@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,6 +58,7 @@ fun BrowserScreen(
     val adsBlocked by browser.adsBlocked.collectAsStateWithLifecycle()
     val streams by browser.sniffer.count.collectAsStateWithLifecycle()
     val players by browser.videos.collectAsStateWithLifecycle()
+    val notice by browser.notice.collectAsStateWithLifecycle()
     val focus = LocalFocusManager.current
 
     // The address box follows the page unless the user is typing in it.
@@ -131,6 +134,25 @@ fun BrowserScreen(
             menu()
         }
         if (!home && progress < 100) LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+
+        // YouTube is refusing to play the video (most often because of a VPN): say so in plain words.
+        if (!home) notice?.let { n ->
+            Row(
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.secondaryContainer).padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.Info, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
+                Text(
+                    n.text,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f).padding(start = 12.dp),
+                )
+                IconButton(onClick = { browser.dismissNotice() }) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close this message", tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+            }
+        }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             // key: switching between the normal and the private browser must swap in the other web view.
