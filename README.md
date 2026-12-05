@@ -1,4 +1,4 @@
-# Grab 2.2 — video and audio downloader for Android
+# Grab 2.2.2 — video and audio downloader for Android
 
 Original app. No ads, no analytics, no accounts. Grab only talks to the sites you visit or download
 from, and to GitHub once a day to update its download engine and its YouTube advert rules.
@@ -19,6 +19,8 @@ AndroidX Media3 (Apache-2.0).
   - YouTube adverts: the advert instructions are taken out of the page before YouTube's player reads
     them, so no advert is lined up. One that starts anyway is covered ("Skipping advert…"), muted and
     skipped. Both are settings.
+  - When YouTube refuses to play a video on the connection in use (most often a VPN), a bar above the
+    page says so in plain words and suggests another VPN location, instead of a bare "Video unavailable".
   - Menu (⋮): back, forward, add to / remove from home page, history, private mode, remove page overlay,
     copy page report (on YouTube it includes an advert timing log).
   - Private mode: its own separate cookies and logins, no history, wiped when you leave it.

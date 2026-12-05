@@ -74,6 +74,8 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
     val blocked = MutableSharedFlow<String>(extraBufferCapacity = 4)
     /** Video players found on the page itself (covers sites such as YouTube that hide their stream). */
     val videos = MutableStateFlow(0)
+    /** Set while YouTube is refusing to play the video on screen: the plain-words explanation shown above the page. */
+    val notice = MutableStateFlow<Playback.Notice?>(null)
     val sniffer = Sniffer()
 
     /** The device's real browser identity, minus the markers that make sites treat an app as second-class. */
@@ -92,6 +94,9 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
     private var lastVisited = ""
     private val consoleLog = ArrayDeque<String>()          // the page's most recent errors and warnings
     private val blockedLog = LinkedHashSet<String>()       // hosts the blocker has stopped on this page
+    private var playbackSeen = ""                          // what the last playback check found, with the page it was on
+    private var playbackRaw = ""                           // the same without the address, for the page report
+    private var noticeDismissed = ""                       // the page whose explanation the user has closed
 
     /** Can this phone's web view run a script before the page's own scripts? (Needed to stop adverts being lined up.) */
     private val earlyScripts: Boolean = try {
@@ -257,6 +262,8 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         webView.clearFormData()
         sniffer.clear()
         videos.value = 0
+        clearPlayback()
+        noticeDismissed = ""
         clearHistoryWhenLoaded = true
         webView.loadUrl("about:blank")
         url.value = ""
@@ -269,6 +276,42 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
     fun probeVideos() {
         if (destroyed || home.value) return
         webView.evaluateJavascript(COUNT_VIDEOS) { r -> videos.value = r?.trim('"')?.toIntOrNull() ?: 0 }
+        probePlayback()
+    }
+
+    /**
+     * Is YouTube refusing to play the video on screen? If so, [notice] explains it (see [Playback]).
+     * The same answer has to come back twice running for the same page before anything is shown, so the
+     * moment between one video and the next never flashes a message up.
+     */
+    private fun probePlayback() {
+        val site = baseDomain(pageHost)
+        if (site != "youtube.com" && site != "youtube-nocookie.com") { clearPlayback(); return }
+        webView.evaluateJavascript(Playback.PROBE) { result ->
+            if (destroyed) return@evaluateJavascript
+            val raw = try { JSONTokener(result).nextValue() as? String } catch (_: Exception) { null }
+            if (raw.isNullOrBlank()) { clearPlayback(); return@evaluateJavascript }
+            val page = webView.url ?: url.value
+            val key = page + "\n" + raw
+            val settled = key == playbackSeen
+            playbackSeen = key
+            playbackRaw = raw
+            if (!settled) return@evaluateJavascript
+            val found = Playback.classify(Playback.parse(raw), Net.vpn.value)
+            notice.value = if (found != null && noticeDismissed != page) found else null
+        }
+    }
+
+    private fun clearPlayback() {
+        playbackSeen = ""
+        playbackRaw = ""
+        notice.value = null
+    }
+
+    /** The user closed the explanation: keep it closed for this page. */
+    fun dismissNotice() {
+        noticeDismissed = webView.url ?: url.value
+        notice.value = null
     }
 
     /**
@@ -311,6 +354,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
                 append("view size: ${webView.width}x${webView.height}px, density ${activity.resources.displayMetrics.density}\n")
                 append("identity: $userAgent\n")
                 append("blocking on: ${adsBlocked.value} | streams seen: ${sniffer.count.value} | players seen: ${videos.value} | fullscreen: ${fullscreen.value} | private: $isPrivate\n")
+                append("vpn on: ${Net.vpn.value} | playback check: ${playbackRaw.ifBlank { "nothing wrong seen" }}\n")
                 if (page == null) append("page script failed: ${result?.take(200)}\n")
                 else {
                     for (key in listOf("viewport", "units", "state", "html", "body", "total")) append("$key: ${page.opt(key)}\n")
@@ -401,6 +445,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
             synchronized(consoleLog) { consoleLog.clear() }
             synchronized(blockedLog) { blockedLog.clear() }
             videos.value = 0
+            clearPlayback()
             setPage(u)
         }
 
