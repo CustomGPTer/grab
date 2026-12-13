@@ -12,7 +12,32 @@
 
 Grab has its own ad-blocking browser. Open a page with a video on it, tap the round Download button, choose a size, and the file is saved to your phone.
 
-> **Please read before you download:** Some uses of Grab can break the law. [What the law says](https://torusapps.com/law/#grab).
+### Downloading
+
+- **Pick the size:** A grid of every resolution the site offers, with the file size where the site gives one.
+- **Sound only:** Save just the audio, as M4A or MP3, with a cover picture, title and artist.
+- **Just a section:** Give a start and an end time to save part of a video.
+- **Start later, pause and resume:** Set a time to start, pause one download or all of them, and a Wi-Fi only switch.
+
+### Browsing
+
+- **Adverts stopped:** A built-in blocker stops adverts and pop-ups, and video adverts are cut out before the player lines them up.
+- **A home page:** Search, shortcut tiles for the sites you use most, and your recent pages.
+- **Private mode:** Separate logins, no history, and everything wiped when you leave it.
+- **Copied links:** Open Grab after copying a link elsewhere and it offers to save it.
+
+### Your files
+
+- **Gallery or private:** Videos go to Movies/Grab and sound to Music/Grab, or keep a file privately inside Grab.
+- **Rename:** Choose a name before it downloads, or rename it later in Files.
+- **A built-in player:** Speed and subtitle controls, swipe to seek, and it carries on where you stopped.
+- **Subtitles:** Saved inside the video when the site has them.
+
+### Keeping up
+
+- **A fresh engine every day:** Sites change often, so Grab fetches the newest download engine once a day.
+- **Open source:** Grab's code for each version is published under GPL-3.0 on its release.
+- **No servers:** Pages load straight from the sites you visit and files are saved straight to your phone.
 
 ## Download the Grab APK
 
