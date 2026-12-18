@@ -58,7 +58,8 @@ data class Source(
 )
 
 /** A failure from the download engine: [message] is short and readable, [log] is the full output for copying. */
-class EngineException(message: String, val log: String) : Exception(message)
+/** [botCheck]: YouTube's "confirm you're not a bot" refusal, which a VPN's shared address usually causes. */
+class EngineException(message: String, val log: String, val botCheck: Boolean = false) : Exception(message)
 
 object Yt {
     private const val DAY = 24 * 60 * 60 * 1000L
@@ -172,8 +173,11 @@ object Yt {
         }
     }
 
-    /** Resolution first, then frame rate; at equal quality prefer H.264 + AAC, which every player handles. */
-    private fun sort(res: Int) = (if (res > 0) "res:$res" else "res") + ",fps,vcodec:h264,acodec:aac"
+    /**
+     * Resolution first, then frame rate; at equal quality prefer H.264 + AAC, which every player handles, then a
+     * whole file over one streamed in pieces (the same order the quality list uses for its sizes).
+     */
+    private fun sort(res: Int) = (if (res > 0) "res:$res" else "res") + ",fps,vcodec:h264,acodec:aac,proto"
 
     /** The phone's language first, then English. */
     internal fun subtitleLanguages(language: String = java.util.Locale.getDefault().language): String =
@@ -293,15 +297,16 @@ object Yt {
     }
 
     /** One of the site's formats, reduced to what decides which one the engine will pick and how big it is. */
-    private class Rep(val h264: Boolean, val aac: Boolean, val tbr: Double, val fps: Int, val size: Long, val muxed: Boolean, val ext: String)
+    private class Rep(val h264: Boolean, val aac: Boolean, val tbr: Double, val fps: Int, val size: Long, val muxed: Boolean, val ext: String, val pieces: Boolean)
 
     /**
      * One tile per resolution the site offers (highest first), then the two audio-only options.
      * If the site states no resolutions, a single "Best" tile. Video is always saved as MP4.
      *
      * Sizes are exact figures from the site only, never estimates. For each resolution the size is that of
-     * the format the engine will pick (highest frame rate, then H.264, then bitrate, matching the download
-     * command), plus the audio track when the video comes without sound. Unknown parts mean no size is shown.
+     * the format the engine will pick (highest frame rate, then H.264, then a whole file over one streamed in
+     * pieces, then bitrate, matching the download command), plus the audio track when the video comes without
+     * sound. Unknown parts mean no size is shown.
      */
     private fun choices(o: JSONObject): List<Choice> {
         val byRes = TreeMap<Int, Rep>(reverseOrder())
@@ -319,6 +324,8 @@ object Yt {
                 size = f.optLong("filesize", 0),                       // the site's stated size; filesize_approx is a guess
                 muxed = acodec.isNotEmpty() && acodec != "none",
                 ext = f.str("ext"),
+                // Streamed in pieces (HLS, DASH): YouTube offers each quality both ways and states no size for these.
+                pieces = f.str("protocol").let { it.startsWith("m3u8") || it.contains("dash") },
             )
             if (vcodec == "none") {
                 // Audio-only track: the engine prefers AAC (it goes into MP4 untouched), then the higher bitrate.
@@ -330,7 +337,8 @@ object Yt {
             val res = listOf(f.optInt("height", 0), f.optInt("width", 0)).filter { it > 0 }.minOrNull() ?: continue
             val cur = byRes[res]
             val better = cur == null || rep.fps > cur.fps ||
-                (rep.fps == cur.fps && ((rep.h264 && !cur.h264) || (rep.h264 == cur.h264 && rep.tbr > cur.tbr)))
+                (rep.fps == cur.fps && ((rep.h264 && !cur.h264) || (rep.h264 == cur.h264 &&
+                    ((!rep.pieces && cur.pieces) || (rep.pieces == cur.pieces && rep.tbr > cur.tbr)))))
             if (better) byRes[res] = rep
         }
 
@@ -352,18 +360,38 @@ object Yt {
         return out
     }
 
-    /** Qualities offered for a batch, where each video's exact resolutions are not known in advance. */
+    /**
+     * Qualities offered for a batch, where each video's real sizes are not known in advance: each is a ceiling
+     * ("Up to 1080p"), and a video that doesn't reach it is saved at its own best.
+     */
     val batchChoices: List<Choice> = listOf(
         Choice("Best", "", 0, null),
-        Choice("2160p", "", 2160, null),
-        Choice("1080p", "", 1080, null),
-        Choice("720p", "", 720, null),
-        Choice("480p", "", 480, null),
+        Choice("Up to 2160p", "", 2160, null),
+        Choice("Up to 1080p", "", 1080, null),
+        Choice("Up to 720p", "", 720, null),
+        Choice("Up to 480p", "", 480, null),
         Choice("M4A", "", 0, "m4a"),
         Choice("MP3", "", 0, "mp3"),
     )
 
     // ---- errors ----
+
+    /**
+     * YouTube's "confirm you're not a bot" check. It isn't really asking for a login: YouTube puts it on addresses
+     * it distrusts, nearly always a VPN's.
+     */
+    fun botMessage(): String =
+        if (Net.vpn.value) "YouTube is blocking your VPN. Turn it off and tap Retry."
+        else "YouTube is refusing this connection for now (its \"are you a robot\" check). Wait a few minutes and tap Retry, or try another network."
+
+    internal fun isBotCheck(text: String): Boolean {
+        val low = text.lowercase()
+        return "not a bot" in low || "confirm you" in low || "confirm that you" in low
+    }
+
+    /** Any YouTube address: advice about catching a page's stream doesn't apply there (it plays in small pieces). */
+    fun isYouTube(url: String?): Boolean =
+        baseDomain(try { java.net.URI(url).host } catch (_: Exception) { null }) in setOf("youtube.com", "youtu.be", "youtube-nocookie.com")
 
     /** Turns the engine's raw output into a short readable reason plus the full text for "Copy error". */
     fun failure(ctx: Context, raw: String?): EngineException {
@@ -372,6 +400,8 @@ object Yt {
             ?: text.lines().lastOrNull { it.isNotBlank() }?.trim()
             ?: "The download engine stopped without saying why."
         val low = line.lowercase()
+        val log = "Grab ${BuildConfig.VERSION_NAME} · yt-dlp ${version(ctx)}\n" + text.take(6000)
+        if (isBotCheck(line)) return EngineException(botMessage(), log, botCheck = true)
         val short = when {
             "unsupported url" in low -> "No downloadable video was recognised at this address."
             "drm" in low -> "This video is DRM-protected. No downloader can save it."
@@ -385,7 +415,6 @@ object Yt {
                 "Could not reach the site. Check your connection."
             else -> line.take(300)
         }
-        val log = "Grab ${BuildConfig.VERSION_NAME} · yt-dlp ${version(ctx)}\n" + text.take(6000)
         return EngineException(short, log)
     }
 }

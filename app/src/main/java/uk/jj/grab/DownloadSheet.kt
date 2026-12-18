@@ -217,7 +217,7 @@ fun DownloadSheet(
                         current = options.name ?: s.info.title,
                         onDismiss = { renaming = false },
                     ) { options.name = it; renaming = false }
-                    if (target.streams.size > 1 || (target.streams.isNotEmpty() && !s.viaStream)) {
+                    if (!Yt.isYouTube(target.url) && (target.streams.size > 1 || (target.streams.isNotEmpty() && !s.viaStream))) {
                         TextButton(onClick = { state = SheetState.PickStream("Wrong video? These are the streams this page was seen playing.") },
                             modifier = Modifier.padding(horizontal = 12.dp)) {
                             Text("Not the right video? Show streams found on the page (${target.streams.size})")
@@ -253,6 +253,7 @@ fun DownloadSheet(
                     Text("Couldn't get a video from this", style = MaterialTheme.typography.titleSmall)
                     Text(s.message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
                     val hint = when {
+                        Yt.isYouTube(target.url) -> null
                         !target.fromBrowser -> "Open it in the Browser tab, start the video playing, then tap Download. Grab can then save the stream the page plays."
                         target.streams.isEmpty() -> "Start the video playing on the page, then tap Download again so Grab can catch its stream."
                         else -> null
@@ -264,7 +265,7 @@ fun DownloadSheet(
                     Row(Modifier.padding(top = 8.dp).horizontalScroll(rememberScrollState())) {
                         TextButton(onClick = { picked = target.startWith; attempt++ }) { Text("Retry") }
                         if (!target.fromBrowser) TextButton(onClick = { onOpenInBrowser(target.url) }) { Text("Open in Browser") }
-                        if (target.streams.size > 1) TextButton(onClick = { state = SheetState.PickStream("Streams this page was seen playing:") }) { Text("Other streams") }
+                        if (target.streams.size > 1 && !Yt.isYouTube(target.url)) TextButton(onClick = { state = SheetState.PickStream("Streams this page was seen playing:") }) { Text("Other streams") }
                         TextButton(onClick = { copyText(ctx, "${target.url}\n\n${s.log}") }) { Text("Copy error") }
                     }
                 }
@@ -471,10 +472,13 @@ private suspend fun resolve(ctx: Context, t: Target, picked: Stream?, stage: (St
     var reason = "No downloadable video was recognised at this address."
     val private = t.privateSession
 
+    // YouTube's bot check (nearly always a VPN) is the real reason whenever it happens, whatever fails after it.
+    var botCheck = false
     suspend fun attempt(src: Source): Lookup? = try {
         Yt.lookup(ctx, src)
     } catch (e: EngineException) {
-        reason = e.message ?: reason
+        if (e.botCheck) botCheck = true
+        reason = if (botCheck) Yt.botMessage() else e.message ?: reason
         log.append(e.log).append("\n\n")
         null
     }
@@ -487,7 +491,8 @@ private suspend fun resolve(ctx: Context, t: Target, picked: Stream?, stage: (St
             val withLogin = Source(t.url, cookies = true, userAgent = t.userAgent, privateSession = private)
             attempt(withLogin)?.let { return toState(it, withLogin, false, t.title) }
         }
-        if (t.streams.isEmpty()) return SheetState.Failed(reason, log.toString())
+        // On YouTube a caught "stream" is only a fragment of the video, so it is never offered in its place.
+        if (t.streams.isEmpty() || Yt.isYouTube(t.url)) return SheetState.Failed(reason, log.toString())
     }
 
     val stream = picked ?: t.streams.first()

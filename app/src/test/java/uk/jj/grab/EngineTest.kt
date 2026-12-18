@@ -83,7 +83,7 @@ class EngineTest {
     @Test fun `best quality video command`() {
         val c = cmd(Task(id = "1", url = "https://example.com/v", title = "T"))
         assertEquals("bv*+ba/b", c.arg("-f"))
-        assertEquals("res,fps,vcodec:h264,acodec:aac", c.arg("-S"))
+        assertEquals("res,fps,vcodec:h264,acodec:aac,proto", c.arg("-S"))
         assertEquals("mp4", c.arg("--merge-output-format"))
         assertEquals("mp4", c.arg("--remux-video"))
         assertEquals("/tmp/x/%(title).150B.%(ext)s", c.arg("-o"))
@@ -100,7 +100,7 @@ class EngineTest {
 
     @Test fun `chosen resolution and page item`() {
         val c = cmd(Task(id = "1", url = "https://example.com/v", title = "T", res = 720, playlistItem = 3))
-        assertEquals("res:720,fps,vcodec:h264,acodec:aac", c.arg("-S"))
+        assertEquals("res:720,fps,vcodec:h264,acodec:aac,proto", c.arg("-S"))
         assertEquals("3", c.arg("--playlist-items"))
     }
 
@@ -208,5 +208,27 @@ class EngineTest {
         assertNull(safeName("  ??? "))
         assertEquals("", fmtEta(-1))
         assertEquals("1m 5s left", fmtEta(65))
+    }
+
+    // ---- YouTube (Grab 2.2.3) ----
+
+    @Test fun `YouTube - every quality shows its exact size, not the streamed-in-pieces copy with no size`() {
+        // Real format list from a home connection (Dec 2026): each quality is offered as HLS pieces and as a whole file.
+        val v = Yt.parse(fixture("youtube_spyhunter.json")) as Lookup.Video
+        assertEquals(listOf(2160, 1440, 1080, 720, 480, 360, 240, 144), v.choices.filter { it.res > 0 }.map { it.res })
+        assertTrue(v.choices.filter { it.res > 0 }.all { it.size > 0 })
+        assertEquals(346_277_612L + 16_844_459L, v.choices.first { it.res == 720 }.size)   // 298 (H.264, whole file) + 140 (AAC)
+        assertEquals(2_368_090_383L + 16_844_459L, v.choices.first { it.res == 2160 }.size)                               // 315 (VP9) + 140
+        assertEquals("60fps", v.choices.first { it.res == 720 }.detail)
+    }
+
+    @Test fun `YouTube bot check reads as a VPN problem, not a login`() {
+        assertTrue(Yt.isBotCheck("ERROR: [youtube] itewFUwFPSo: Sign in to confirm you’re not a bot. Use --cookies-from-browser"))
+        assertFalse(Yt.isBotCheck("ERROR: [youtube] abc: Private video. Sign in if you've been granted access"))
+        Net.vpn.value = true
+        assertEquals("YouTube is blocking your VPN. Turn it off and tap Retry.", Yt.botMessage())
+        Net.vpn.value = false
+        assertFalse(Yt.botMessage().contains("VPN"))
+        assertTrue(Yt.isYouTube("https://m.youtube.com/watch?v=x") && Yt.isYouTube("https://youtu.be/x") && !Yt.isYouTube("https://vimeo.com/1"))
     }
 }
