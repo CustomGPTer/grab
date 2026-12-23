@@ -4,15 +4,10 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 
-private val TWO_PART_SUFFIX = setOf("co", "com", "org", "net", "gov", "ac", "edu")
-
-/** "www.bbc.co.uk" -> "bbc.co.uk". A rough registrable-domain guess, good enough for grouping one site's hosts. */
+/** "www.bbc.co.uk" -> "bbc.co.uk": the site a host belongs to (see [Suffixes]). */
 fun baseDomain(host: String?): String {
     val h = host?.lowercase()?.trim('.') ?: return ""
-    val parts = h.split('.')
-    if (parts.size <= 2) return h
-    val twoPart = parts.last().length == 2 && parts[parts.size - 2] in TWO_PART_SUFFIX
-    return parts.takeLast(if (twoPart) 3 else 2).joinToString(".")
+    return if (h.isEmpty()) "" else Suffixes.site(h)
 }
 
 fun hostOf(url: String?): String? =
@@ -50,14 +45,69 @@ fun humanSize(b: Long): String {
     }
 }
 
+/**
+ * The most a file name may take up, in bytes, without its extension. The phone's limit is 255 for the whole name;
+ * the rest is room for the extension, a " (12)" when the name is taken, and the engine's own temporary endings.
+ */
+const val NAME_BYTES = 180
+
+/** Shortens text to at most [max] bytes as stored on disk, never cutting a character or a joined emoji in half. */
+fun fitBytes(text: String, max: Int): String {
+    if (text.toByteArray().size <= max) return text
+    val edges = java.text.BreakIterator.getCharacterInstance().apply { setText(text) }
+    var end = 0
+    var used = 0
+    var next = edges.next()
+    while (next != java.text.BreakIterator.DONE) {
+        used += text.substring(end, next).toByteArray().size
+        if (used > max) break
+        end = next
+        next = edges.next()
+    }
+    // Emoji joined by an invisible joiner belong together; don't leave half of one.
+    var cut = text.substring(0, end)
+    while (cut.endsWith('\u200D') || (end < text.length && text[end] == '\u200D' && cut.isNotEmpty())) {
+        end = cut.offsetByCodePoints(cut.length, -1)
+        cut = cut.substring(0, end)
+    }
+    return cut
+}
+
 /** A page title made safe to use as a file name, or null if nothing usable is left. */
 fun safeName(raw: String?): String? {
     val s = raw
         ?.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), " ")
         ?.replace(Regex("""\s+"""), " ")
-        ?.trim()
-        ?.take(120)
+        ?.trim()?.trimStart('.')
+        ?.let { fitBytes(it, NAME_BYTES) }
+        ?.trim { it == ' ' || it == '.' }
     return if (s.isNullOrBlank()) null else s
+}
+
+// ---- what is safe to copy ----
+
+private val LINK = Regex("""(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>)\]}]+""")
+private val LOOSE_QUERY = Regex("""\?[\w%.~+\[\]-]+=[^\s"'<>)]*""")
+private val VIDEO_ID = Regex("""(\[[\w:+.-]+] )(\S+)(:)""")
+
+/** An address with everything that can identify a person or open something taken out of it. */
+fun redactUrl(url: String, siteOnly: Boolean = false): String {
+    val scheme = url.substringBefore("://")
+    val rest = url.substringAfter("://")
+    val end = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
+    val host = rest.substring(0, end).substringAfterLast('@')
+    if (siteOnly) return "$scheme://$host" + if (end < rest.length) "/…" else ""
+    val path = rest.substring(end).substringBefore('#').substringBefore('?')
+        .split('/').joinToString("/") { if (it.length > 60 || '=' in it || ';' in it) "…" else it }
+    return "$scheme://$host$path" + if ('?' in rest || '#' in rest) "?…" else ""
+}
+
+/** Text for sharing: addresses lose their sign-in, query and fragment. [private]: only the site is left, and no video numbers. */
+fun redact(text: String, private: Boolean = false): String {
+    var t = LINK.replace(text) { redactUrl(it.value, private) }
+    t = LOOSE_QUERY.replace(t) { "?…" }
+    if (private) t = VIDEO_ID.replace(t) { it.groupValues[1] + "…" + it.groupValues[3] }
+    return t
 }
 
 /** Where in-progress downloads live. One sub-folder per task so partial files can be resumed. */

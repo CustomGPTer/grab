@@ -153,7 +153,24 @@
     } catch (e) { }
   }
 
-  var adSince = 0, adCount = 0, mutedByUs = false, fastByUs = false, sawMeta = false, sawSeek = false, sawClick = false;
+  var adSince = 0, adCount = 0, sawMeta = false, sawSeek = false, sawClick = false;
+  // What each player was set to outside adverts, and which player the advert settings were put on. Only that
+  // player is ever put back, and only what is still as it was left: anything changed since is somebody's choice.
+  var usual = new WeakMap(), held = [];
+  function hold(v) {
+    for (var i = 0; i < held.length; i++) if (held[i].v === v) return held[i];
+    // YouTube slows its own player to normal speed for an advert, so the last speed seen before it is the one to keep.
+    var rate = usual.has(v) ? usual.get(v) : v.playbackRate;
+    var h = { v: v, rate: rate === 16 ? 1 : rate, ourMute: false, ourRate: false };
+    held.push(h);
+    return h;
+  }
+  function release() {
+    held.splice(0).forEach(function (h) {
+      if (h.ourMute && h.v.muted) h.v.muted = false;
+      if (h.ourRate) { try { if (h.v.playbackRate === 16) h.v.playbackRate = h.rate; } catch (e) { } }
+    });
+  }
   var watched = null, heard = null, lastHref = '', playingNoted = true;
 
   function inAd(p) {
@@ -200,11 +217,12 @@
         note('advert ' + adCount + ' started: ' + describe(v));
       }
       if (v) {
-        if (!v.muted) { v.muted = true; mutedByUs = true; }
+        var h = hold(v);
+        if (!v.muted) { v.muted = true; h.ourMute = true; }
         var d = v.duration;
         if (isFinite(d) && d > 0) {
           if (!sawMeta) { sawMeta = true; note('advert loaded, ' + Math.round(d) + 's long'); }
-          try { if (v.playbackRate < 16) { v.playbackRate = 16; fastByUs = true; } } catch (e) { }
+          try { if (v.playbackRate < 16) { v.playbackRate = 16; h.ourRate = true; } } catch (e) { }
           if (v.currentTime < d - 0.3) {
             try { v.currentTime = d; } catch (e) { }
             if (!sawSeek) { sawSeek = true; note('jumped the advert to its end'); }
@@ -227,9 +245,9 @@
         adSince = 0;
         playingNoted = false;
       }
+      release();
       if (v) {
-        if (mutedByUs) { v.muted = false; mutedByUs = false; }
-        if (fastByUs) { fastByUs = false; try { if (v.playbackRate === 16) v.playbackRate = 1; } catch (e) { } }
+        usual.set(v, v.playbackRate);
         if (!playingNoted && !v.paused && v.readyState > 2 && v.currentTime > 0) {
           playingNoted = true;
           note('video playing');

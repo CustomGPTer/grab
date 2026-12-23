@@ -1,4 +1,4 @@
-# Grab 2.2.2 — video and audio downloader for Android
+# Grab 2.2.4 — video and audio downloader for Android
 
 Original app. No ads, no analytics, no accounts. Grab only talks to the sites you visit or download
 from, and to GitHub once a day to update its download engine and its YouTube advert rules.
@@ -6,7 +6,9 @@ from, and to GitHub once a day to update its download engine and its YouTube adv
 The download engine is `yt-dlp` with `ffmpeg`, bundled through
 [youtubedl-android](https://github.com/yausername/youtubedl-android) (GPL-3.0). The ad blocklist is the
 [StevenBlack unified hosts list](https://github.com/StevenBlack/hosts) (MIT). The built-in player uses
-AndroidX Media3 (Apache-2.0).
+AndroidX Media3 (Apache-2.0). `assets/public_suffixes.txt` is the [Public Suffix List](https://publicsuffix.org/)
+(MPL 2.0), which tells one owner's site from another's. `engine/webp-16k` holds libwebp (BSD) rebuilt for phones
+with 16 KB memory pages.
 
 ## What it does
 
@@ -37,7 +39,8 @@ AndroidX Media3 (Apache-2.0).
   - Logins: tried without first; only if that fails does Grab retry with its browser's cookies for the site.
   - Share → Grab from any app, `+` to paste, and an offer to download a link you copied elsewhere.
 - **Downloads tab**: up to three at once (a setting), pause and resume, Wi-Fi only (a setting), retry
-  that carries on from the partial file. The queue is saved and survives the app being closed.
+  that carries on from the partial file. The queue is saved and survives the app being closed; start times
+  survive the phone being restarted.
 - **Files tab**: rename or delete files. Gallery (Movies/Grab and Music/Grab) and Private (kept inside Grab, hidden from Gallery
   and other apps; deleted if Grab is uninstalled). Built-in player: speed and subtitle controls, swipe to
   seek, double-tap to jump 10 seconds, carries on where you stopped.
@@ -53,7 +56,7 @@ AndroidX Media3 (Apache-2.0).
 3. Use the same keystore every time. Android only installs an update over the top if the signature matches.
 
 Raise `versionCode` in `app/build.gradle.kts` for each new build. `./gradlew testDebugUnitTest` runs the
-off-device tests.
+off-device tests; `node app/src/test/js/yt_ads_test.js` tests the advert script.
 
 ## Notes
 

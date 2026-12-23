@@ -37,7 +37,7 @@ import java.util.Date
 /**
  * Everything that can be personalised. Each change takes effect straight away and is remembered.
  *
- * @param onClearBrowserData wipes the browser's cookies, logins, cache and site data.
+ * @param onClearBrowserData wipes the browser's cookies, logins, cache and site data, and says how it went.
  * @param onThemeChanged     applies a new light/dark choice.
  * @param message            shows a short confirmation at the bottom of the screen.
  */
@@ -60,7 +60,7 @@ fun SettingsScreen(padding: PaddingValues, onClearBrowserData: () -> Unit, onThe
         item { Pick("Downloads at once", "More at once finishes a queue sooner, but a site is more likely to slow you down.", listOf("1", "2", "3"), parallel - 1) { Prefs.parallel.value = it + 1 } }
         item { Toggle("Wi-Fi only", "Downloads wait in the queue while the phone is on mobile data.", Prefs.wifiOnly) }
         item { Toggle("Ask for quality every time", "Off: every download takes the best quality without asking.", Prefs.askQuality) }
-        item { Toggle("Save privately by default", "Ticks 'Save privately' for you. Private files are kept inside Grab, hidden from Gallery, and are deleted if Grab is uninstalled.", Prefs.privateByDefault) }
+        item { Toggle("Save privately by default", "Ticks 'Save privately' for you. Private files are kept inside Grab, hidden from Gallery and never named in notifications, and are deleted if Grab is uninstalled. They still show in Grab's own lists.", Prefs.privateByDefault) }
         item { Toggle("Subtitles in the video", "When a site provides subtitles they are saved inside the MP4, to switch on or off in the player.", Prefs.subtitles) }
         item { Toggle("Cover art and tags on audio", "Audio files get the video's picture as album art, with title and artist filled in.", Prefs.coverArt) }
         item { Toggle("Offer links I've copied", "If you copied a link in another app, Grab offers to download it when opened.", Prefs.offerCopied) }
@@ -71,7 +71,7 @@ fun SettingsScreen(padding: PaddingValues, onClearBrowserData: () -> Unit, onThe
         item { Toggle("Skip YouTube adverts", "Covers, mutes and skips adverts inside YouTube's player. Switch off if YouTube objects.", Prefs.skipYouTubeAds) }
         item { Toggle("Stop YouTube adverts loading", "Faster: the advert is never lined up, so the video starts straight away. Switch off if videos stop playing; adverts are then skipped instead.", Prefs.pruneYouTubeAds) }
         item { Action("Clear history", "Removes the list of pages you have visited.", "Clear") { Places.clearHistory(); message("History cleared") } }
-        item { Action("Clear browser data", "Removes cookies, logins, saved site data and cache.", "Clear") { confirmClear = true } }
+        item { Action("Clear browser data", "Removes cookies, logins, saved site data and cache, in private mode too if it's on.", "Clear") { confirmClear = true } }
 
         item { Section("Download button") }
         item { Pick("Colour when a video is found", "The button is grey until then.", listOf("Red", "Green", "Phone colour"), colour) { Prefs.buttonColour.value = it } }
@@ -149,12 +149,11 @@ fun SettingsScreen(padding: PaddingValues, onClearBrowserData: () -> Unit, onThe
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("Clear browser data?") },
-        text = { Text("Removes all cookies, logins, saved site data and cache from Grab's browser. Downloaded files, shortcuts and the download list are not touched.") },
+        text = { Text("Removes all cookies, logins, saved site data and cache from Grab's browser, and from private mode if it's on. Downloaded files, shortcuts and the download list are not touched.") },
         confirmButton = {
             TextButton(onClick = {
                 confirmClear = false
                 onClearBrowserData()
-                message("Browser data cleared")
             }) { Text("Clear") }
         },
         dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },

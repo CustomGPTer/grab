@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,9 +47,9 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        // Wi-Fi only: if the phone drops to mobile data mid-download, park what is running until Wi-Fi is back.
+        // Wi-Fi only: if the phone drops to mobile data mid-download, or the setting is switched on there, park what is running.
         scope.launch(Dispatchers.Main) {
-            Net.wifi.collect { if (!Net.downloadsAllowed) park() }
+            Net.allowed.collect { if (!it) park() }
         }
     }
 
@@ -59,6 +60,9 @@ class DownloadService : Service() {
             // Android can refuse (e.g. its daily background allowance is used up). Carry on while the app is open.
             Log.w(App.TAG, "could not enter foreground: ${e.message}")
         }
+        DownloadStore.startRefused.value = false
+        Scheduler.cancelRetry(this)
+        NotificationManagerCompat.from(this).cancel(NOTIF_WAITING)
         pump()
         return START_NOT_STICKY
     }
@@ -76,7 +80,7 @@ class DownloadService : Service() {
                         run(task)
                     } catch (e: Exception) {
                         Log.e(App.TAG, "download crashed", e)
-                        DownloadStore.update(task.id, persist = true) { copy(status = Status.FAILED, error = e.message ?: e.toString()) }
+                        DownloadStore.settle(task) { copy(status = Status.FAILED, phase = "", error = e.message ?: e.toString()) }
                     } finally {
                         lastTick.remove(task.id)
                         synchronized(lock) { running-- }
@@ -86,6 +90,8 @@ class DownloadService : Service() {
             }
             Scheduler.arm(this)          // anything set to start later gets (or keeps) its alarm
             if (running == 0) {
+                // Waiting for Wi-Fi: look again now and then, in case Android has closed Grab by the time it's back.
+                if (!Net.downloadsAllowed && DownloadStore.anythingDue()) Scheduler.retry(this, soon = false)
                 releaseWake()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -104,41 +110,47 @@ class DownloadService : Service() {
         }
     }
 
-    private fun run(task: Task) {
+    // Resumed at once after a pause, a download could otherwise start again while its last run is still letting go.
+    private val turns = ConcurrentHashMap<String, Any>()
+
+    internal fun run(task: Task) = synchronized(turns.getOrPut(task.id) { Any() }) {
         val tmp = File(tmpRoot(this), task.id).apply { mkdirs() }
+        try {
+            // Finished last time but could not be saved: nothing to download again.
+            val file = Yt.ready(tmp) ?: fetch(task, tmp)
+            if (file != null) save(task, file, tmp)
+        } finally {
+            // Cancelled or removed: delete the partial file. Paused or parked: keep it to resume.
+            if (gone(task.id)) tmp.deleteRecursively()
+        }
+    }
+
+    /** Runs the engine. Returns the finished file, or null if the run was stopped or failed (which it then records). */
+    private fun fetch(task: Task, tmp: File): File? {
         var withCookies = task.cookies
+        // Already known to need a login, and the only one it may use has gone.
+        if (withCookies && Cookies.sessionOver(task.privateSession, task.session)) { fail(task, Yt.SESSION_OVER, null, withCookies); return null }
         while (true) {
-            val cookieFile = if (withCookies) Cookies.write(this, task.id, listOf(task.pageUrl, task.url, task.referer), task.privateSession) else null
+            val cookieFile = if (withCookies) Cookies.write(this, task.id, listOf(task.pageUrl, task.url, task.referer), task.privateSession, task.session) else null
             try {
-                if (stateOf(task.id) != Status.RUNNING) { if (gone(task.id)) tmp.deleteRecursively(); return }
+                if (!DownloadStore.current(task)) return null
+                File(tmp, Yt.RESULT).delete()
                 val request = Yt.downloadRequest(task, tmp, cookieFile)
-                Yt.engine {
-                    YoutubeDL.getInstance().execute(request, task.id, false) { progress, eta, line -> tick(task.id, progress, eta, line) }
+                engine(request, task.id) { progress, eta, line ->
+                    // Stopped in the moment before the engine was up and running, so it wasn't there to be ended.
+                    if (!DownloadStore.current(task)) stopProcess(task.id) else tick(task.id, progress, eta, line)
                 }
-                if (gone(task.id)) { tmp.deleteRecursively(); return }
-
-                val file = tmp.listFiles()
-                    ?.filter { it.isFile && it.extension.lowercase() !in LEFTOVERS }
-                    ?.maxByOrNull { it.length() }
-                    ?: throw IOException("The engine finished but produced no file.")
-
-                DownloadStore.update(task.id) { copy(phase = "Saving", progress = 100f) }
-                val (uri, name) = if (task.privateFile) Library.keepPrivate(this, file) else Library.publish(this, file, task.audioFormat != null)
-                tmp.deleteRecursively()
-                DownloadStore.update(task.id, persist = true) {
-                    copy(status = Status.DONE, progress = 100f, phase = "", outputUri = uri.toString(), outputName = name)
-                }
-                post(task.id.hashCode(), resultNotification("Downloaded", name, playIntent(uri, name)))
-                return
+                if (!DownloadStore.current(task)) return null
+                val file = Yt.finished(tmp) ?: throw IOException("The engine finished, but it isn't clear which file is the whole video. Nothing was saved.")
+                File(tmp, Yt.READY).writeText(file.name)
+                return file
             } catch (_: YoutubeDL.CanceledException) {
-                // Stopped on purpose. Cancelled or removed: delete the partial file. Paused or parked: keep it to resume.
-                if (gone(task.id)) tmp.deleteRecursively()
-                return
+                return null                 // stopped on purpose
             } catch (e: Exception) {
-                if (gone(task.id)) { tmp.deleteRecursively(); return }
-                if (stopping || stateOf(task.id) != Status.RUNNING) return
+                if (stopping || !DownloadStore.current(task)) return null
+                val needsLogin = e is YoutubeDLException && Yt.mayNeedLogin(e.message)
                 // "Only if the first try fails": one more go with the browser's login for this site, if it has one.
-                if (!withCookies && Cookies.has(task.privateSession, task.pageUrl, task.url)) {
+                if (needsLogin && !withCookies && Cookies.has(task.privateSession, task.session, task.pageUrl, task.url)) {
                     withCookies = true
                     DownloadStore.update(task.id) { copy(phase = "Retrying with your login", progress = -1f) }
                     continue
@@ -148,15 +160,59 @@ class DownloadService : Service() {
                     is YoutubeDLException -> Yt.failure(this, e.message)
                     else -> EngineException(e.message ?: e.toString(), e.stackTraceToString().take(4000))
                 }
-                DownloadStore.update(task.id, persist = true) {
-                    copy(status = Status.FAILED, phase = "", error = failure.message, log = failure.log, cookies = withCookies)
-                }
-                post(task.id.hashCode(), resultNotification("Download failed", task.title, openAppIntent()))
-                return
+                val asksLogin = needsLogin && Yt.LOGIN_NEEDED == failure.message && Cookies.sessionOver(task.privateSession, task.session)
+                fail(task, if (asksLogin) Yt.SESSION_OVER else failure.message, failure.log, withCookies)
+                return null
             } finally {
                 cookieFile?.delete()
             }
         }
+    }
+
+    /** Puts the finished file where it belongs. A pause or cancel during this undoes it. */
+    private fun save(task: Task, file: File, tmp: File) {
+        if (!DownloadStore.current(task)) return
+        DownloadStore.update(task.id) { copy(phase = "Saving", progress = 100f) }
+        val wanted = { DownloadStore.current(task) }
+        val (uri, name) = try {
+            if (task.privateFile) Library.keepPrivate(this, file, wanted) else Library.publish(this, file, task.audioFormat != null, wanted)
+        } catch (_: SaveStopped) {
+            return
+        } catch (e: Exception) {
+            Log.w(App.TAG, "save failed", e)
+            val full = "ENOSPC" in e.toString() || "ENOSPC" in e.cause.toString() || "No space" in e.toString() || filesDir.usableSpace < file.length()
+            fail(
+                task,
+                (if (full) "Downloaded, but there isn't enough space on the phone to save it. Free some up, then tap Retry."
+                else "Downloaded, but it couldn't be saved. Tap Retry.") + " It won't be downloaded again.",
+                e.stackTraceToString().take(4000), task.cookies,
+            )
+            return
+        }
+        val done = DownloadStore.settle(task) {
+            copy(status = Status.DONE, progress = 100f, phase = "", outputUri = uri.toString(), outputName = name, fileGone = false)
+        }
+        if (done) {
+            tmp.deleteRecursively()
+            post(task.id.hashCode(), finishedNotification(task, uri, name))
+        } else undo(uri, file)
+    }
+
+    /** The download was paused or cancelled as the last of it was being saved: take the saved copy back out. */
+    private fun undo(uri: Uri, file: File) {
+        try {
+            val saved = if (uri.scheme == "file") uri.path?.let(::File) else null
+            if (saved == null) contentResolver.delete(uri, null, null)
+            else if (file.exists() || !saved.renameTo(file)) saved.delete()      // moved rather than copied: give it back
+        } catch (e: Exception) {
+            Log.w(App.TAG, "undo save: ${e.message}")
+        }
+    }
+
+    private fun fail(task: Task, message: String?, log: String?, withCookies: Boolean) {
+        val failed = DownloadStore.settle(task) { copy(status = Status.FAILED, phase = "", error = message, log = log, cookies = withCookies) }
+        if (failed) post(task.id.hashCode(), if (task.confidential) resultNotification("Private download failed", "Open Grab to see why.", openAppIntent())
+        else resultNotification("Download failed", task.title, openAppIntent()))
     }
 
     private fun stateOf(id: String): Status? = DownloadStore.get(id)?.status
@@ -235,10 +291,12 @@ class DownloadService : Service() {
         try { NotificationManagerCompat.from(this).notify(id, n) } catch (_: SecurityException) { /* permission declined */ }
     }
 
-    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
-        this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-    )
+    private fun openAppIntent(): PendingIntent = openApp(this)
+
+    /** A private download is never named, and never opens straight from a notification. */
+    private fun finishedNotification(task: Task, uri: Uri, name: String): Notification =
+        if (task.confidential) resultNotification("Private download finished", "Open Grab to see it.", openAppIntent())
+        else resultNotification("Downloaded", name, playIntent(uri, name))
 
     /** Tapping a "Downloaded" notification plays the file in Grab's own player. */
     private fun playIntent(uri: Uri, name: String): PendingIntent = PendingIntent.getActivity(
@@ -253,7 +311,7 @@ class DownloadService : Service() {
         val pct = if (known.isEmpty()) -1 else known.map { it.progress }.average().toInt()
         val title = when (active.size) {
             0 -> "Preparing downloads"
-            1 -> active[0].title
+            1 -> if (active[0].confidential) "Private download" else active[0].title
             else -> "${active.size} downloads running"
         }
         val text = buildString {
@@ -272,30 +330,79 @@ class DownloadService : Service() {
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setProgress(100, pct.coerceAtLeast(0), pct < 0)
+            .setPublicVersion(locked(this, "Downloading"))
             .build()
     }
 
-    private fun resultNotification(title: String, text: String, intent: PendingIntent): Notification =
-        NotificationCompat.Builder(this, App.CHANNEL)
-            .setSmallIcon(R.drawable.ic_download)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setContentIntent(intent)
-            .setAutoCancel(true)
-            .build()
+    private fun resultNotification(title: String, text: String, intent: PendingIntent) = note(this, title, text, intent)
 
     companion object {
         const val NOTIF_ID = 1
-        private val LEFTOVERS = setOf("part", "ytdl", "json", "txt", "tmp", "vtt", "srt", "jpg", "jpeg", "png", "webp")
+        const val NOTIF_WAITING = 3
         private val PERCENT = Regex("""\[download\]\s+(\d+(?:\.\d+)?)%""")
 
-        /** Make sure the service is working through the queue. Call after adding or re-queuing tasks. */
-        fun kick(ctx: Context) {
+        /** What shows on a locked screen when the phone is set to hide details there: that something happened, not what. */
+        private fun locked(ctx: Context, title: String): Notification =
+            NotificationCompat.Builder(ctx, App.CHANNEL).setSmallIcon(R.drawable.ic_download).setContentTitle(title).build()
+
+        private fun note(ctx: Context, title: String, text: String, intent: PendingIntent): Notification =
+            NotificationCompat.Builder(ctx, App.CHANNEL)
+                .setSmallIcon(R.drawable.ic_download)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setContentIntent(intent)
+                .setAutoCancel(true)
+                .setPublicVersion(locked(ctx, "Grab"))
+                .build()
+
+        /** Takes away the "Downloaded" notification of a file that has since been moved, renamed or deleted. */
+        fun forgetResult(ctx: Context, t: Task) = try {
+            NotificationManagerCompat.from(ctx).cancel(t.id.hashCode())
+        } catch (_: Exception) { }
+
+        /**
+         * Make sure the service is working through the queue. Call after adding or re-queuing tasks.
+         * Android can refuse while Grab is in the background. The queue is untouched, so it is asked again through
+         * an alarm (which is allowed to); if even that is refused, a notification says so.
+         */
+        fun kick(ctx: Context, fromAlarm: Boolean = false) {
+            if (!Net.downloadsAllowed) {
+                // Nothing may run on this connection. The change back to Wi-Fi starts it; the alarm is there in case Grab is closed by then.
+                Scheduler.arm(ctx)
+                Scheduler.retry(ctx, soon = false)
+                return
+            }
             try {
-                ctx.startForegroundService(Intent(ctx, DownloadService::class.java))
+                start(ctx)
             } catch (e: Exception) {
                 Log.w(App.TAG, "could not start download service: ${e.message}")
+                DownloadStore.startRefused.value = true
+                Scheduler.retry(ctx, soon = !fromAlarm)
+                if (fromAlarm) try {
+                    NotificationManagerCompat.from(ctx).notify(
+                        NOTIF_WAITING, note(ctx, "Downloads are waiting", "Android wouldn't let Grab start them by itself. Tap to carry on.", openApp(ctx)),
+                    )
+                } catch (_: SecurityException) { /* permission declined */ }
             }
+        }
+
+        /** Runs one engine command. A test puts its own in place. */
+        internal var engine: (YoutubeDLRequest, String, (Float, Long, String) -> Unit) -> Unit = { request, id, line ->
+            Yt.engine { YoutubeDL.getInstance().execute(request, id, false, line) }
+        }
+
+        /** How the service is started; a test puts a refusal here. */
+        internal var start: (Context) -> Unit = { it.startForegroundService(Intent(it, DownloadService::class.java)) }
+
+        private fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
+            ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        /** Starts what is due, and sets the alarm for what isn't yet. */
+        fun wake(ctx: Context) {
+            Scheduler.arm(ctx)
+            if (DownloadStore.anythingDue()) kick(ctx)
         }
 
         private fun stopProcess(id: String) {
@@ -319,9 +426,15 @@ class DownloadService : Service() {
             Scheduler.arm(ctx)
         }
 
-        /** Carries on a paused download, retries a failed one, or starts a scheduled one now. */
+        /** Carries on a paused download or retries a failed one. One set to start later still waits for its time. */
         fun resume(ctx: Context, id: String) {
             DownloadStore.requeue(id)
+            wake(ctx)
+        }
+
+        /** Starts a scheduled download now instead. */
+        fun startNow(ctx: Context, id: String) {
+            DownloadStore.requeue(id, now = true)
             kick(ctx)
         }
 
@@ -329,7 +442,7 @@ class DownloadService : Service() {
 
         fun resumeAll(ctx: Context) {
             DownloadStore.tasks.value.filter { it.status == Status.PAUSED }.forEach { DownloadStore.requeue(it.id) }
-            kick(ctx)
+            wake(ctx)
         }
     }
 }

@@ -1,4 +1,7 @@
+import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
+import org.apache.commons.compress.archivers.zip.ZipFile
 import java.util.Properties
+import java.util.zip.ZipFile as JdkZipFile
 
 plugins {
     id("com.android.application")
@@ -22,8 +25,8 @@ android {
         applicationId = "uk.jj.grab"
         minSdk = 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "2.2.3"
+        versionCode = 12
+        versionName = "2.2.4"
         // Galaxy S23 is arm64. Add "armeabi-v7a" if you ever need 32-bit devices.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -55,9 +58,18 @@ android {
     }
 
     // Required by youtubedl-android: native libs must be extracted, not loaded from inside the APK.
-    packaging { jniLibs { useLegacyPackaging = true } }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            // The patched copy made below comes first and is the one that is used.
+            pickFirsts += "lib/arm64-v8a/libffmpeg.zip.so"
+        }
+    }
 
-    testOptions { unitTests.isReturnDefaultValues = true }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 val youtubedlAndroid = "0.18.1"
@@ -82,4 +94,58 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")   // real JSON parser for unit tests (Android's is a stub off-device)
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core-ktx:1.6.1")
+    testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
+/*
+ * Phones with 16 KB memory pages can only load libraries laid out for them. All of ffmpeg's are except five
+ * WebP ones, which it cannot start without. This puts the rebuilt ones in engine/webp-16k (see the README
+ * there) into ffmpeg's archive. Everything else in it is copied across untouched.
+ */
+val ffmpegAar: Configuration by configurations.creating { isTransitive = false }
+dependencies { ffmpegAar("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid@aar") }
+
+abstract class PatchFfmpeg : DefaultTask() {
+    @get:InputFiles abstract val aar: ConfigurableFileCollection
+    @get:InputDirectory abstract val replacements: DirectoryProperty
+    @get:OutputDirectory abstract val out: DirectoryProperty
+
+    @TaskAction fun run() {
+        val abi = "arm64-v8a"
+        val dest = out.get().asFile.resolve(abi).apply { deleteRecursively(); mkdirs() }
+        val inner = temporaryDir.resolve("libffmpeg.zip")
+        JdkZipFile(aar.singleFile).use { z ->
+            z.getInputStream(z.getEntry("jni/$abi/libffmpeg.zip.so")).use { i -> inner.outputStream().use { i.copyTo(it) } }
+        }
+        val fresh = replacements.get().asFile.resolve(abi).listFiles()!!.filter { it.extension == "so" }.associateBy { "usr/lib/${it.name}" }
+        var swapped = 0
+        ZipFile(inner).use { from ->
+            ZipArchiveOutputStream(dest.resolve("libffmpeg.zip.so")).use { to ->
+                for (e in from.entriesInPhysicalOrder) {
+                    val new = fresh[e.name]
+                    // Copied raw, so links and file modes stay as they are.
+                    if (new == null) to.addRawArchiveEntry(e, from.getRawInputStream(e))
+                    else {
+                        val n = org.apache.commons.compress.archivers.zip.ZipArchiveEntry(e.name)
+                        n.time = e.time
+                        n.unixMode = e.unixMode
+                        to.putArchiveEntry(n); new.inputStream().use { it.copyTo(to) }; to.closeArchiveEntry()
+                        swapped++
+                    }
+                }
+            }
+        }
+        check(swapped == fresh.size) { "Only $swapped of ${fresh.size} WebP libraries were found in ffmpeg's archive. Has it been updated?" }
+    }
+}
+
+val patchFfmpeg = tasks.register<PatchFfmpeg>("patchFfmpeg") {
+    aar.from(ffmpegAar)
+    replacements.set(rootProject.layout.projectDirectory.dir("engine/webp-16k"))
+    out.set(layout.buildDirectory.dir("generated/ffmpeg16k"))
+}
+androidComponents.onVariants { v -> v.sources.jniLibs?.addGeneratedSourceDirectory(patchFfmpeg, PatchFfmpeg::out) }

@@ -55,6 +55,8 @@ data class Source(
     val fixedName: String? = null,
     /** Came from the private-mode browser: a login retry uses that browser's own cookies. */
     val privateSession: Boolean = false,
+    /** Which private session (see [Cookies.PrivateSession]). */
+    val session: String? = null,
 )
 
 /** A failure from the download engine: [message] is short and readable, [log] is the full output for copying. */
@@ -185,10 +187,12 @@ object Yt {
 
     /**
      * Reads a time typed as seconds, m:ss or h:mm:ss. Returns seconds, or null if it is not a time.
+     * After a colon only 00 to 59 will do: 1:90 is a slip, not two and a half minutes.
      */
     fun parseClock(text: String): Int? {
         val parts = text.trim().split(':')
-        if (parts.isEmpty() || parts.size > 3 || parts.any { it.isEmpty() || !it.all(Char::isDigit) || it.length > 5 }) return null
+        if (parts.isEmpty() || parts.size > 3 || parts.any { it.isEmpty() || !it.all { c -> c in '0'..'9' } || it.length > 5 }) return null
+        if (parts.drop(1).any { it.length > 2 || it.toInt() > 59 }) return null
         return parts.fold(0) { acc, p -> acc * 60 + p.toInt() }
     }
 
@@ -202,6 +206,8 @@ object Yt {
             if (t.section != null) addOption("--download-sections", "*${t.section}")
             val name = t.fixedName?.replace("%", "%%") ?: "%(title).150B"
             addOption("-o", "${tmp.absolutePath}/$name.%(ext)s")
+            // The engine writes down which file is the finished one, so it never has to be guessed at.
+            addCommands(listOf("--print-to-file", "after_move:filepath", "${tmp.absolutePath.replace("%", "%%")}/$RESULT"))
             if (t.audioFormat != null) {
                 addOption("-f", "ba/b")
                 addOption("-x")
@@ -226,11 +232,38 @@ object Yt {
             }
         }
 
+    /** Where the engine notes the finished file, and where Grab notes one that is ready and only needs saving. */
+    internal const val RESULT = "grab-result.txt"
+    internal const val READY = "grab-ready.txt"
+
+    private val LEFTOVERS = setOf("part", "ytdl", "json", "txt", "tmp", "vtt", "srt", "jpg", "jpeg", "png", "webp")
+    private val FRAGMENT = Regex("""\.f[\w-]+\.\w+$|\.temp\.\w+$|\.part-Frag\d+""")
+
+    /**
+     * The file this run finished. Null if that can't be told for certain: half of a video (the picture without its
+     * sound) or a piece left from an earlier try looks just like the real thing, and must never be saved as it.
+     */
+    internal fun finished(tmp: File): File? {
+        val told = try { File(tmp, RESULT).readLines() } catch (_: Exception) { emptyList() }
+            .map { File(it.trim()) }.distinct()
+            .filter { it.parentFile?.absolutePath == tmp.absolutePath && it.isFile && it.length() > 0 }
+        if (told.isNotEmpty()) return told.maxByOrNull { it.length() }
+        // A page whose parts the engine joins into one names the parts, which are gone by now. One whole file is left.
+        return tmp.listFiles().orEmpty()
+            .filter { it.isFile && it.length() > 0 && it.extension.lowercase() !in LEFTOVERS && !FRAGMENT.containsMatchIn(it.name) }
+            .singleOrNull()
+    }
+
+    /** A file an earlier run finished but could not save. */
+    internal fun ready(tmp: File): File? = try {
+        File(tmp, File(tmp, READY).readText().trim()).takeIf { it.name.isNotEmpty() && it.isFile && it.length() > 0 && it != tmp }
+    } catch (_: Exception) { null }
+
     // ---- looking an address up ----
 
     /** What is at this address: one video (with its qualities) or several videos. Cancellable. */
     suspend fun lookup(ctx: Context, src: Source): Lookup = runInterruptible(Dispatchers.IO) {
-        val cookieFile = if (src.cookies) Cookies.write(ctx, "look-${System.nanoTime()}", listOf(src.url, src.referer), src.privateSession) else null
+        val cookieFile = if (src.cookies) Cookies.write(ctx, "look-${System.nanoTime()}", listOf(src.url, src.referer), src.privateSession, src.session) else null
         try {
             val first = query(ctx, src, cookieFile)
             // A list holding exactly one separately-addressed video: open that video so its real qualities can be shown.
@@ -376,17 +409,39 @@ object Yt {
 
     // ---- errors ----
 
+    const val NO_SPACE = "The phone is out of storage space. Free some up, then tap Retry."
+    const val LOGIN_NEEDED = "This video needs a login. Log in to the site in the Browser tab, then try again."
+    const val SESSION_OVER = "This needs the login from a private session that has ended. Open the page in private mode again, log in, and download it from there."
+
     /**
      * YouTube's "confirm you're not a bot" check. It isn't really asking for a login: YouTube puts it on addresses
      * it distrusts, nearly always a VPN's.
      */
     fun botMessage(): String =
-        if (Net.vpn.value) "YouTube is blocking your VPN. Turn it off and tap Retry."
+        if (Net.vpn.value) "YouTube is asking whether you're a robot, most likely because of your VPN. Try another VPN location, or turn it off, and tap Retry."
         else "YouTube is refusing this connection for now (its \"are you a robot\" check). Wait a few minutes and tap Retry, or try another network."
 
     internal fun isBotCheck(text: String): Boolean {
         val low = text.lowercase()
-        return "not a bot" in low || "confirm you" in low || "confirm that you" in low
+        return "not a bot" in low || "not a robot" in low
+    }
+
+    private val LOCAL = listOf(
+        "no space left", "errno 28", "errno 30", "errno 13", "errno 36", "permission denied", "read-only file system", "file name too long",
+        "unable to open for writing", "unable to write", "unable to rename", "unable to create", "ffmpeg", "ffprobe", "postprocess", "conversion failed", "memory",
+    )
+    private val UNREACHABLE = listOf(
+        "name resolution", "network is unreachable", "timed out", "connection reset", "connection refused", "no address associated",
+        "unable to resolve", "certificate verify", "http error 429", "http error 5", "unsupported url", "drm",
+    )
+
+    /**
+     * Could being logged in make a difference to this failure? Not if the phone, the connection or the converter is
+     * what failed: then asking the site again as the signed-in user would be for nothing.
+     */
+    internal fun mayNeedLogin(text: String?): Boolean {
+        val line = text.orEmpty().lines().filter { "ERROR" in it }.joinToString("\n").ifBlank { text.orEmpty() }.lowercase()
+        return line.isNotBlank() && LOCAL.none { it in line } && UNREACHABLE.none { it in line }
     }
 
     /** Any YouTube address: advice about catching a page's stream doesn't apply there (it plays in small pieces). */
@@ -404,9 +459,12 @@ object Yt {
         if (isBotCheck(line)) return EngineException(botMessage(), log, botCheck = true)
         val short = when {
             "unsupported url" in low -> "No downloadable video was recognised at this address."
+            "confirm your age" in low || "age-restricted" in low || "age restricted" in low || "inappropriate for some users" in low ->
+                "This video is age-restricted. Log in to the site in the Browser tab with an account that's allowed to watch it, then try again."
+            "no space left" in low || "errno 28" in low -> NO_SPACE
             "drm" in low -> "This video is DRM-protected. No downloader can save it."
             "sign in" in low || "log in" in low || "login" in low || "members" in low || "cookies" in low ->
-                "This video needs a login. Log in to the site in the Browser tab, then try again."
+                LOGIN_NEEDED
             "geo" in low || "not available in your" in low || "your country" in low -> "The site says this video is not available in your region."
             "http error 403" in low -> "The site refused the request (403 Forbidden)."
             "http error 404" in low -> "The site says this page or video no longer exists (404)."

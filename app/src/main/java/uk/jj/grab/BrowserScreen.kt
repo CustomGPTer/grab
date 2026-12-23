@@ -49,6 +49,7 @@ fun BrowserScreen(
     padding: PaddingValues,
     browser: Browser,
     menu: @Composable () -> Unit,
+    message: (String) -> Unit,
     onDownload: (Target) -> Unit,
 ) {
     val url by browser.url.collectAsStateWithLifecycle()
@@ -56,6 +57,7 @@ fun BrowserScreen(
     val progress by browser.progress.collectAsStateWithLifecycle()
     val fullscreen by browser.fullscreen.collectAsStateWithLifecycle()
     val adsBlocked by browser.adsBlocked.collectAsStateWithLifecycle()
+    val blockingOn by Prefs.adBlock.flow.collectAsStateWithLifecycle()        // the master switch in Settings
     val streams by browser.sniffer.count.collectAsStateWithLifecycle()
     val players by browser.videos.collectAsStateWithLifecycle()
     val notice by browser.notice.collectAsStateWithLifecycle()
@@ -115,14 +117,18 @@ fun BrowserScreen(
                     focus.clearFocus()
                     if (address.isNotBlank()) browser.load(address)
                 }),
-                // The shield shows whether blocking is on for this site; tap it to switch.
+                // The shield shows whether blocking is on for this site; tap it to switch. With the master switch off there is nothing to switch here.
                 leadingIcon = if (home) null else {
                     {
-                        IconButton(onClick = { browser.toggleAdBlock() }) {
+                        IconButton(onClick = { if (!browser.toggleAdBlock()) message("Ad blocking is switched off for every site. Turn it on in Settings.") }) {
                             Icon(
-                                painterResource(if (adsBlocked) R.drawable.ic_shield else R.drawable.ic_shield_off),
-                                contentDescription = if (adsBlocked) "Ad blocking is on for this site. Tap to switch off." else "Ad blocking is off for this site. Tap to switch on.",
-                                tint = if (adsBlocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                painterResource(if (adsBlocked && blockingOn) R.drawable.ic_shield else R.drawable.ic_shield_off),
+                                contentDescription = when {
+                                    !blockingOn -> "Ad blocking is switched off for every site in Settings."
+                                    adsBlocked -> "Ad blocking is on for this site. Tap to switch off."
+                                    else -> "Ad blocking is off for this site. Tap to switch on."
+                                },
+                                tint = if (adsBlocked && blockingOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }

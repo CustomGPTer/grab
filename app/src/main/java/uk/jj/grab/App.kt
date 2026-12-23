@@ -9,14 +9,23 @@ import android.os.Build
 import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.concurrent.thread
 
 class App : Application() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
     override fun onCreate() {
         super.onCreate()
         Prefs.init(this)
         Places.init(this)              // shortcuts and history
+        Suffixes.init(this)            // which hosts belong to one site
+        Library.tidy(this)             // half-written private copies from a save that was cut short
         DownloadStore.init(this)       // saved queue and history; interrupted downloads go back in the queue
         AdBlock.init(this)
         YouTubeAds.init(this)          // advert rules: the built-in copy now, a newer one from the Grab site once a day
@@ -25,10 +34,12 @@ class App : Application() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Downloads", NotificationManager.IMPORTANCE_LOW)
         )
+        Scheduler.arm(this)            // alarms do not survive a restart or an update; the saved queue does
 
-        // Wi-Fi only: when Wi-Fi comes back, carry on with whatever was waiting for it.
-        Net.init(this) {
-            if (DownloadStore.tasks.value.any { it.status == Status.QUEUED }) DownloadService.kick(this)
+        // Wi-Fi only: when Wi-Fi comes back, or the setting is switched off, carry on with whatever was waiting.
+        Net.init(this)
+        scope.launch {
+            Net.allowed.drop(1).collect { if (it && DownloadStore.anythingDue()) DownloadService.kick(this@App) }
         }
 
         // Unpack the download engine off the main thread, then run the once-a-day update check.

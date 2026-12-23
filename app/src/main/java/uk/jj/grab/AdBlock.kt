@@ -15,6 +15,8 @@ import kotlin.concurrent.thread
 object AdBlock {
     @Volatile private var table = LongArray(0)
     @Volatile private var off: Set<String> = emptySet()
+    /** Sites switched off during private mode: kept in memory for that session only, and apart from the normal list. */
+    @Volatile private var privateOff: Set<String> = emptySet()
 
     fun init(ctx: Context) {
         off = Prefs.adblockOff
@@ -64,19 +66,28 @@ object AdBlock {
     }
 
     /** Is blocking switched on for the site currently being viewed? */
-    fun enabled(pageHost: String?): Boolean = Prefs.adBlock.value && baseDomain(pageHost) !in off
+    fun enabled(pageHost: String?, private: Boolean = false): Boolean =
+        Prefs.adBlock.value && baseDomain(pageHost) !in (if (private) privateOff else off)
 
     /** Block a request? Never blocks the site's own hosts, only third parties on the list. */
-    fun shouldBlock(requestHost: String?, pageHost: String?): Boolean =
-        enabled(pageHost) && !sameSite(requestHost, pageHost) && isBlocked(requestHost)
+    fun shouldBlock(requestHost: String?, pageHost: String?, private: Boolean = false): Boolean =
+        enabled(pageHost, private) && !sameSite(requestHost, pageHost) && isBlocked(requestHost)
 
-    /** Flip blocking for one site. Returns the new state (true = blocking on). */
-    fun toggle(pageHost: String?): Boolean {
+    /**
+     * Flip blocking for one site. Does nothing while the master switch in Settings is off: there is nothing to
+     * flip then, and saving an exception nobody can see would leave the site unprotected later.
+     * @return true if it was changed.
+     */
+    fun toggle(pageHost: String?, private: Boolean = false): Boolean {
         val key = baseDomain(pageHost)
-        if (key.isEmpty()) return true
-        val next = if (key in off) off - key else off + key
-        off = next
-        Prefs.adblockOff = next
-        return key !in next
+        if (key.isEmpty() || !Prefs.adBlock.value) return false
+        val now = if (private) privateOff else off
+        val next = if (key in now) now - key else now + key
+        if (private) privateOff = next
+        else { off = next; Prefs.adblockOff = next }
+        return true
     }
+
+    /** Private mode has started or ended: its exceptions go with it. */
+    fun forgetPrivate() { privateOff = emptySet() }
 }

@@ -17,6 +17,8 @@ data class Stream(val url: String, val kind: String, val referer: String?, val a
 class Sniffer {
     private val found = LinkedHashMap<String, Stream>()
     private var page = ""
+    private var leftSite = ""        // the site just left, whose last requests can still be coming in
+    private var leftAt = 0L
 
     /** Roughly how many separate videos the caught streams amount to (for the Download button's badge). */
     val count = MutableStateFlow(0)
@@ -26,10 +28,17 @@ class Sniffer {
         val key = url?.substringBefore('#') ?: return
         synchronized(found) {
             if (key == page) return
+            val now = System.currentTimeMillis()
+            if (sameSite(hostOf(key), hostOf(page))) {
+                // A single-page site may request the next video's stream just before it changes the address.
+                found.values.removeAll { it.at < now - 1500 }
+            } else {
+                // A different site: nothing the last one played has any business here.
+                found.clear()
+                leftSite = baseDomain(hostOf(page))
+                leftAt = now
+            }
             page = key
-            // A single-page site may request the next video's stream just before it changes the address.
-            val cutoff = System.currentTimeMillis() - 1500
-            found.values.removeAll { it.at < cutoff }
             count.value = estimate()
         }
     }
@@ -37,6 +46,7 @@ class Sniffer {
     fun clear() = synchronized(found) {
         found.clear()
         page = ""
+        leftSite = ""
         count.value = 0
     }
 
@@ -45,6 +55,11 @@ class Sniffer {
         val kind = classify(url) ?: if (force) "Video file" else return
         val s = url.toString()
         synchronized(found) {
+            // The page being left can get one more request in after the address has changed. That stream is its own.
+            if (leftSite.isNotEmpty() && System.currentTimeMillis() - leftAt < 3000) {
+                val from = hostOf(referer)
+                if (baseDomain(from) == leftSite && !sameSite(from, hostOf(page))) return
+            }
             if (found.size >= 40 || found.containsKey(s)) return
             found[s] = Stream(s, kind, referer, System.currentTimeMillis())
             count.value = estimate()

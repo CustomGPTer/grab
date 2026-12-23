@@ -2,7 +2,6 @@ package uk.jj.grab
 
 import android.content.ActivityNotFoundException
 import android.content.ContentUris
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.media.ThumbnailUtils
@@ -99,13 +98,13 @@ private fun queryGallery(ctx: Context): List<MediaFile> {
 
 /** Files kept inside Grab, which Gallery and other apps cannot see. */
 private fun queryPrivate(ctx: Context): List<MediaFile> =
-    Library.privateDir(ctx).listFiles().orEmpty().filter { it.isFile }.sortedByDescending { it.lastModified() }.map {
+    Library.privateFiles(ctx).sortedByDescending { it.lastModified() }.map {
         val audio = Library.isAudio(it.name)
         MediaFile(Uri.fromFile(it), it.name, it.length(), it.lastModified(), if (audio) "audio/*" else "video/*", audio, it)
     }
 
 @Composable
-fun FilesScreen(padding: PaddingValues) {
+fun FilesScreen(padding: PaddingValues, message: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val tasks by DownloadStore.tasks.collectAsStateWithLifecycle()
@@ -138,7 +137,14 @@ fun FilesScreen(padding: PaddingValues) {
                         onRename = { renaming = f },
                         onMoveToGallery = {
                             scope.launch {
-                                withContext(Dispatchers.IO) { try { f.file?.let { Library.moveToGallery(ctx, it) } } catch (_: Exception) { } }
+                                val how = withContext(Dispatchers.IO) { f.file?.let { Library.moveToGallery(ctx, it) } }
+                                message(
+                                    when (how) {
+                                        FileChange.DONE -> "Moved to Gallery"
+                                        FileChange.COPY_LEFT -> "Copied to Gallery, but the private copy couldn't be removed"
+                                        else -> "Couldn't move it to Gallery. The private file is still here."
+                                    }
+                                )
                                 refresh++
                             }
                         },
@@ -166,7 +172,7 @@ fun FilesScreen(padding: PaddingValues) {
             confirmButton = {
                 TextButton(enabled = safeName(text) != null, onClick = {
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) { rename(ctx, f, text) }
+                        val ok = withContext(Dispatchers.IO) { Library.rename(ctx, f.uri, f.file, f.name, text) }
                         if (ok) { renaming = null; refresh++ } else failed = true
                     }
                 }) { Text("Rename") }
@@ -182,12 +188,12 @@ fun FilesScreen(padding: PaddingValues) {
             text = { Text(f.name) },
             confirmButton = {
                 TextButton(onClick = {
-                    try {
-                        if (f.file != null) f.file.delete() else ctx.contentResolver.delete(f.uri, null, null)
-                        Prefs.setPlayPosition(f.uri.toString(), 0)
-                    } catch (_: Exception) { }
                     pendingDelete = null
-                    refresh++
+                    scope.launch {
+                        val gone = withContext(Dispatchers.IO) { Library.delete(ctx, f.uri, f.file) }
+                        if (!gone) message("Couldn't delete that file")
+                        refresh++
+                    }
                 }) { Text("Delete") }
             },
             dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } },
@@ -241,29 +247,6 @@ private fun FileRow(f: MediaFile, onOpen: () -> Unit, onDelete: () -> Unit, onRe
             }
         }
     }
-}
-
-/** Renames a saved file, keeping its extension. Works for Gallery files (which Grab owns) and private ones. */
-private fun rename(ctx: Context, f: MediaFile, newName: String): Boolean {
-    val base = safeName(newName) ?: return false
-    val ext = f.name.substringAfterLast('.', "")
-    val name = if (ext.isEmpty()) base else "$base.$ext"
-    if (name == f.name) return true
-    return try {
-        if (f.file != null) {
-            val dest = File(f.file.parentFile, name)
-            if (dest.exists()) false
-            else f.file.renameTo(dest).also { moved ->
-                // The player remembers its place by the file's address, which has just changed.
-                if (moved) {
-                    Prefs.setPlayPosition(Uri.fromFile(dest).toString(), Prefs.playPosition(f.uri.toString()))
-                    Prefs.setPlayPosition(f.uri.toString(), 0)
-                }
-            }
-        } else {
-            ctx.contentResolver.update(f.uri, ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name) }, null, null) > 0
-        }
-    } catch (_: Exception) { false }
 }
 
 private fun openElsewhere(ctx: Context, f: MediaFile) {

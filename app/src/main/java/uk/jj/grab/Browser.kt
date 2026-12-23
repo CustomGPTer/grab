@@ -48,6 +48,8 @@ data class Target(
     val startWith: Stream? = null,
     /** Asked for from the private-mode browser, so any login retry uses that browser's own cookies. */
     val privateSession: Boolean = false,
+    /** Which private session that was. */
+    val session: String? = null,
 )
 
 /**
@@ -139,7 +141,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         setDownloadListener { link, _, _, _, _ ->
             val page = this@Browser.url.value
             val stream = Stream(link, "File", page, System.currentTimeMillis())
-            onDirectDownload?.invoke(Target(page, this@Browser.title.value, listOf(stream), true, userAgent, stream, isPrivate))
+            onDirectDownload?.invoke(Target(page, this@Browser.title.value, listOf(stream), true, userAgent, stream, isPrivate, profile))
         }
         installYouTube(this)                                      // before the first page loads
         if (startUrl != null) loadUrl(startUrl)
@@ -149,7 +151,10 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
     private val settingsWatch = activity.lifecycleScope.launch {
         combine(Prefs.adBlock.flow, Prefs.skipYouTubeAds.flow, Prefs.pruneYouTubeAds.flow, YouTubeAds.changed) { _, _, _, _ -> }
             .drop(1)
-            .collect { installYouTube(webView) }
+            .collect {
+                installYouTube(webView)
+                adsBlocked.value = AdBlock.enabled(pageHost, isPrivate)       // the shield follows the master switch
+            }
     }
 
     /** This browser's cookie store (private mode has its own). */
@@ -188,16 +193,21 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         if (u.isNullOrBlank() || u == "about:blank") return
         url.value = u
         pageHost = hostOf(u)
-        adsBlocked.value = AdBlock.enabled(pageHost)
+        adsBlocked.value = AdBlock.enabled(pageHost, isPrivate)
         sniffer.pageChanged(u)
         if (!isPrivate) Prefs.lastUrl = u
     }
 
-    /** Switch blocking on or off for the current site and reload so it takes effect. */
-    fun toggleAdBlock() {
-        adsBlocked.value = AdBlock.toggle(pageHost)
+    /**
+     * Switch blocking on or off for the current site and reload so it takes effect.
+     * @return false if nothing was changed because blocking is switched off altogether in Settings.
+     */
+    fun toggleAdBlock(): Boolean {
+        if (!AdBlock.toggle(pageHost, isPrivate)) return Prefs.adBlock.value
+        adsBlocked.value = AdBlock.enabled(pageHost, isPrivate)
         installYouTube(webView)
         webView.reload()
+        return true
     }
 
     /**
@@ -211,7 +221,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         if (destroyed || !earlyScripts) return
         try { adScript?.remove() } catch (_: Throwable) { }
         adScript = null
-        if (!Prefs.skipYouTubeAds.value || !AdBlock.enabled("youtube.com")) return
+        if (!Prefs.skipYouTubeAds.value || !AdBlock.enabled("youtube.com", isPrivate)) return
         val js = YouTubeAds.script() ?: return
         adScript = try {
             WebViewCompat.addDocumentStartJavaScript(view, js, YOUTUBE_ORIGINS)
@@ -227,7 +237,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
      * The script installs itself once per page; calling this repeatedly is harmless.
      */
     private fun siteScripts() {
-        if (destroyed || adScript != null || !Prefs.skipYouTubeAds.value || !AdBlock.enabled(pageHost)) return
+        if (destroyed || adScript != null || !Prefs.skipYouTubeAds.value || !AdBlock.enabled(pageHost, isPrivate)) return
         val site = baseDomain(pageHost)
         if (site == "youtube.com" || site == "youtube-nocookie.com") YouTubeAds.script()?.let { webView.evaluateJavascript(it, null) }
     }
@@ -253,11 +263,13 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         webView.destroy()
     }
 
-    /** Wipes cookies, logins, site storage, cache and history, then returns to the home page. */
-    fun clearData() {
-        cookieJar?.removeAllCookies(null)
-        cookieJar?.flush()
-        WebStorage.getInstance().deleteAllData()
+    /**
+     * Wipes cookies, logins, site storage, cache and history of this browser alone, and returns to the home page.
+     * @param done told whether the logins have really gone, once the web view has said so.
+     */
+    fun clearData(done: (Boolean) -> Unit = {}) {
+        if (destroyed) { done(false); return }
+        webView.stopLoading()
         webView.clearCache(true)
         webView.clearFormData()
         sniffer.clear()
@@ -268,6 +280,27 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         webView.loadUrl("about:blank")
         url.value = ""
         home.value = true
+        wipeStores(done)
+    }
+
+    /** Empties this browser's cookie jar and site storage, and checks that they are empty. */
+    fun wipeStores(done: (Boolean) -> Unit) {
+        val jar = cookieJar
+        var answered = false
+        fun answer(ok: Boolean) { if (!answered) { answered = true; done(ok) } }
+        val stored = try {
+            val storage = if (profile != null) ProfileStore.getInstance().getProfile(profile)?.webStorage else WebStorage.getInstance()
+            storage?.deleteAllData()
+            storage != null
+        } catch (_: Throwable) { false }
+        if (jar == null) { answer(false); return }
+        try {
+            jar.removeAllCookies {
+                val empty = try { jar.flush(); !jar.hasCookies() } catch (_: Throwable) { false }
+                answer(empty && stored)
+            }
+        } catch (_: Throwable) { answer(false) }
+        activity.window.decorView.postDelayed({ answer(false) }, 5_000)          // the web view never answered
     }
 
     // ---- video detection and download hand-off ----
@@ -328,7 +361,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
                 val srcs = o.optJSONArray("s")
                 if (srcs != null) for (i in 0 until srcs.length()) sniffer.offer(Uri.parse(srcs.getString(i)), page, force = true)
             } catch (_: Exception) { /* page blocked the probe; the request log is still used */ }
-            done(Target(page, pageTitle, sniffer.list(), true, userAgent, null, isPrivate))
+            done(Target(page, pageTitle, sniffer.list(), true, userAgent, null, isPrivate, profile))
         }
     }
 
@@ -342,12 +375,15 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         webView.evaluateJavascript(UNSTICK) { r -> done(r?.trim('"')?.toIntOrNull() ?: 0) }
     }
 
-    /** A plain-text description of the page as the web view sees it, for working out why a page misbehaves. */
-    fun report(done: (String) -> Unit) {
+    /**
+     * A plain-text description of the page as the web view sees it, for working out why a page misbehaves.
+     * [done] gets it twice: as it is, and with addresses cut down and the page's own words taken out, for sharing.
+     */
+    fun report(done: (full: String, safe: String) -> Unit) {
         webView.evaluateJavascript(REPORT) { result ->
             val page = try { JSONObject(JSONTokener(result).nextValue() as String) } catch (_: Exception) { null }
             val engine = try { WebView.getCurrentWebViewPackage()?.let { "${it.packageName} ${it.versionName}" } } catch (_: Exception) { null }
-            val text = buildString {
+            fun text(words: Boolean) = buildString {
                 append("Grab ${BuildConfig.VERSION_NAME} page report\n")
                 append("address: ${webView.url}\n")
                 append("web view: $engine\n")
@@ -361,7 +397,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
                     for (key in listOf("layers", "centre", "frames")) {
                         val arr = page.optJSONArray(key) ?: continue
                         append("\n[$key]\n")
-                        for (i in 0 until arr.length()) append("${arr.optString(i)}\n")
+                        for (i in 0 until arr.length()) append("${arr.optString(i).let { if (words) it else it.substringBefore(" | ") }}\n")
                     }
                     // What the YouTube advert script did and when. Times count from when the page began to load.
                     val ads = page.optJSONObject("ads")
@@ -382,7 +418,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
                 synchronized(blockedLog) { append(blockedLog.joinToString(", ")) }
                 append("\n")
             }
-            done(text)
+            done(text(true), redact(text(false), isPrivate))
         }
     }
 
@@ -428,7 +464,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
 
     private fun handlePopup(target: String?, userGesture: Boolean) {
         if (target == null || !target.startsWith("http")) return
-        val blockingOn = AdBlock.enabled(pageHost)
+        val blockingOn = AdBlock.enabled(pageHost, isPrivate)
         when {
             // A link the user tapped that stays on the same site: just follow it in this view.
             userGesture && (!blockingOn || sameSite(hostOf(target), pageHost)) -> webView.loadUrl(target)
@@ -472,7 +508,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
             // Never hand off to other apps (intent://, market:// and the like).
             if (scheme != "http" && scheme != "https") return true
             // Stop the page being dragged off to a known ad / tracker host.
-            if (request.isForMainFrame && AdBlock.shouldBlock(request.url.host, pageHost)) {
+            if (request.isForMainFrame && AdBlock.shouldBlock(request.url.host, pageHost, isPrivate)) {
                 blocked.tryEmit(request.url.toString())
                 return true
             }
@@ -482,7 +518,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         // Runs on a background thread for every request the page makes.
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val u = request.url
-            if (!request.isForMainFrame && AdBlock.shouldBlock(u.host, pageHost)) {
+            if (!request.isForMainFrame && AdBlock.shouldBlock(u.host, pageHost, isPrivate)) {
                 noteBlocked(u.host)
                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
             }
@@ -540,7 +576,10 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
 
     companion object {
         const val GOOGLE = "https://www.google.com"
-        const val PRIVATE_PROFILE = "private"
+        private const val PRIVATE_PROFILE = "private"
+
+        /** A name for a new private session's store. Never used twice, so nothing left of an old one can turn up in it. */
+        fun newPrivateProfile(): String = PRIVATE_PROFILE + "-" + java.util.UUID.randomUUID()
 
         /** Where the YouTube advert script runs. ("*." covers m., www., music. and so on, but not the bare name.) */
         private val YOUTUBE_ORIGINS = setOf(
@@ -555,12 +594,18 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
             WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
         } catch (_: Throwable) { false }
 
-        /** Deletes everything private mode stored. Only possible once its web view has been destroyed. */
-        fun wipePrivateData() {
-            try {
-                if (privateModeSupported()) ProfileStore.getInstance().deleteProfile(PRIVATE_PROFILE)
-            } catch (_: Throwable) { /* still in use or never created */ }
-        }
+        /**
+         * Deletes everything private mode stored, except for the session named [keep]. Only possible once its web
+         * view has been destroyed. Returns true if none of it is left.
+         */
+        fun wipePrivateData(keep: String? = null): Boolean = try {
+            if (!privateModeSupported()) true
+            else {
+                val store = ProfileStore.getInstance()
+                val old = store.allProfileNames.filter { it.startsWith(PRIVATE_PROFILE) && it != keep }
+                old.map { try { store.deleteProfile(it) } catch (_: Throwable) { false /* still in use */ } }.all { it }
+            }
+        } catch (_: Throwable) { false }
 
         private const val PROBE = "(function(){var o=[];document.querySelectorAll('video,audio,video source,audio source')" +
             ".forEach(function(e){var s=e.currentSrc||e.src;if(s&&s.indexOf('http')===0)o.push(s)});" +

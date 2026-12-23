@@ -11,6 +11,8 @@ import java.io.File
 /** Checks the parts that can be proven off-device, against lookup results captured from live sites. */
 class EngineTest {
 
+    @org.junit.Before fun suffixes() = File("src/main/assets/public_suffixes.txt").bufferedReader().use { Suffixes.load(it) }
+
     private fun fixture(name: String) = javaClass.classLoader!!.getResource(name)!!.readText()
 
     // ---- reading what the engine found ----
@@ -226,7 +228,7 @@ class EngineTest {
         assertTrue(Yt.isBotCheck("ERROR: [youtube] itewFUwFPSo: Sign in to confirm you’re not a bot. Use --cookies-from-browser"))
         assertFalse(Yt.isBotCheck("ERROR: [youtube] abc: Private video. Sign in if you've been granted access"))
         Net.vpn.value = true
-        assertEquals("YouTube is blocking your VPN. Turn it off and tap Retry.", Yt.botMessage())
+        assertEquals("YouTube is asking whether you're a robot, most likely because of your VPN. Try another VPN location, or turn it off, and tap Retry.", Yt.botMessage())
         Net.vpn.value = false
         assertFalse(Yt.botMessage().contains("VPN"))
         assertTrue(Yt.isYouTube("https://m.youtube.com/watch?v=x") && Yt.isYouTube("https://youtu.be/x") && !Yt.isYouTube("https://vimeo.com/1"))

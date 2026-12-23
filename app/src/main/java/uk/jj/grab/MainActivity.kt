@@ -18,15 +18,20 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,14 +60,19 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -99,7 +109,7 @@ class MainActivity : ComponentActivity() {
                     browser = privateBrowser ?: normal,
                     privateOn = privateBrowser != null,
                     setPrivate = ::setPrivate,
-                    onClearBrowserData = { normal.clearData() },
+                    onClearBrowserData = ::clearBrowserData,
                     onThemeChanged = {
                         // Rebuild the screen so the window and the web pages pick the new light/dark choice up at once.
                         App.applyTheme(this@MainActivity)
@@ -113,29 +123,60 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Turns private mode on or off. Returns a short message to show. */
-    private fun setPrivate(on: Boolean): String {
+    /** Clears the normal browser and, if private mode is on, that one too. [say] is told what really happened. */
+    private fun clearBrowserData(say: (String) -> Unit) {
+        val private = privateBrowser
+        normal.clearData { ok ->
+            if (private == null) say(if (ok) "Browser data cleared" else CLEAR_FAILED)
+            else private.clearData { alsoOk ->
+                say(if (ok && alsoOk) "Browser data cleared, including private mode" else CLEAR_FAILED)
+            }
+        }
+    }
+
+    /** Turns private mode on or off, and says so once it is true. */
+    private fun setPrivate(on: Boolean, say: (String) -> Unit) {
         if (on) {
-            if (privateBrowser != null) return "Private mode is already on"
-            if (!Browser.privateModeSupported()) return "Private mode needs a newer Android System WebView on this phone"
-            return try {
+            if (privateBrowser != null) return say("Private mode is already on")
+            if (!Browser.privateModeSupported()) return say("Private mode needs a newer Android System WebView on this phone")
+            say(try {
                 normal.pause()
-                val b = Browser(this, null, Browser.PRIVATE_PROFILE)
-                Cookies.privateJar = b.cookieJar
+                AdBlock.forgetPrivate()
+                val profile = Browser.newPrivateProfile()
+                val b = Browser(this, null, profile)
+                Cookies.privateSession = Cookies.PrivateSession(profile, b.cookieJar)
                 privateBrowser = b
                 "Private mode on"
             } catch (e: Throwable) {
                 Browser.wipePrivateData()
                 "Private mode could not start on this phone"
+            })
+            return
+        }
+        val b = privateBrowser ?: return say("Private mode is already off")
+        privateBrowser = null
+        Cookies.privateSession = null
+        AdBlock.forgetPrivate()
+        // Empty it first, while it can still be asked whether it is empty; then take the whole store away.
+        b.wipeStores { empty ->
+            b.destroy()
+            removeStore(0) { gone ->
+                say(
+                    when {
+                        gone -> "Private mode off. Its cookies and logins have been wiped."
+                        empty -> "Private mode off. Its cookies and logins have been cleared; the rest goes when Grab next starts."
+                        else -> "Private mode off, but its data couldn't be cleared yet. Close Grab and open it again to finish."
+                    }
+                )
             }
         }
-        val b = privateBrowser ?: return "Private mode is already off"
-        privateBrowser = null
-        Cookies.privateJar = null
-        b.destroy()
-        // Its data can only be deleted once its web view has fully gone, so try now and again shortly after.
-        for (delay in longArrayOf(0, 400, 2000)) window.decorView.postDelayed({ if (privateBrowser == null) Browser.wipePrivateData() }, delay)
-        return "Private mode off. Its cookies and logins have been wiped."
+    }
+
+    // A private store can only be deleted once its web view has fully gone, so try now and again shortly after.
+    private fun removeStore(tries: Int, done: (Boolean) -> Unit) {
+        if (Browser.wipePrivateData(keep = Cookies.privateSession?.id)) return done(true)
+        if (tries >= 4) return done(false)
+        window.decorView.postDelayed({ removeStore(tries + 1, done) }, 400L * (tries + 1))
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -154,7 +195,7 @@ class MainActivity : ComponentActivity() {
         (privateBrowser ?: normal).resume()
         Yt.checkDaily(applicationContext)
         // Carry on with anything that was queued or interrupted last time.
-        if (DownloadStore.tasks.value.any { it.status == Status.QUEUED }) DownloadService.kick(this)
+        DownloadService.wake(this)
     }
 
     override fun onStop() {
@@ -171,7 +212,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         privateBrowser?.destroy()
         privateBrowser = null
-        Cookies.privateJar = null
+        Cookies.privateSession = null
+        AdBlock.forgetPrivate()
         normal.destroy()
         Browser.wipePrivateData()
         super.onDestroy()
@@ -216,6 +258,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         @JvmStatic var openingOff = false
         const val KEY_URL = "browser_url"
+        private const val CLEAR_FAILED = "Some browser data couldn't be cleared. Close Grab, open it and try again."
     }
 }
 
@@ -248,8 +291,8 @@ private enum class Tab(val label: String, val icon: Int?) {
 fun GrabApp(
     browser: Browser,
     privateOn: Boolean,
-    setPrivate: (Boolean) -> String,
-    onClearBrowserData: () -> Unit,
+    setPrivate: (Boolean, (String) -> Unit) -> Unit,
+    onClearBrowserData: ((String) -> Unit) -> Unit,
     onThemeChanged: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -258,6 +301,7 @@ fun GrabApp(
     var tab by rememberSaveable { mutableIntStateOf(Tab.BROWSER.ordinal) }
     var target by remember { mutableStateOf<Target?>(null) }
     var showHistory by remember { mutableStateOf(false) }
+    var details by remember { mutableStateOf<CopyDetails?>(null) }
     val tasks by DownloadStore.tasks.collectAsStateWithLifecycle()
     val openCount = tasks.count { it.open }
     val home by browser.home.collectAsStateWithLifecycle()
@@ -282,14 +326,15 @@ fun GrabApp(
         }
     }
 
-    // A link copied in another app: offer it, once.
-    val copied by DownloadStore.copiedUrl.collectAsStateWithLifecycle()
-    LaunchedEffect(copied) {
-        val url = copied ?: return@LaunchedEffect
-        DownloadStore.copiedUrl.value = null
-        if (target != null) return@LaunchedEffect
-        val result = snack.showSnackbar("Download the link you copied? ${hostOf(url) ?: ""}", actionLabel = "Download", duration = SnackbarDuration.Long)
-        if (result == SnackbarResult.ActionPerformed) target = Target(url, userAgent = browser.userAgent)
+    // A link copied in another app: offer it, once. A newer one takes the place of an offer still on screen.
+    val busy by rememberUpdatedState(target != null)
+    LaunchedEffect(Unit) {
+        DownloadStore.copiedUrl.filterNotNull().collectLatest { url ->
+            DownloadStore.copiedUrl.value = null           // taken; it must not be offered again
+            if (busy) return@collectLatest
+            val result = snack.showSnackbar("Download the link you copied? ${hostOf(url) ?: ""}", actionLabel = "Download", duration = SnackbarDuration.Long)
+            if (result == SnackbarResult.ActionPerformed) target = Target(url, userAgent = browser.userAgent)
+        }
     }
 
     // Pop-ups and redirects the browser stopped: say so, and let the user open one if it was wanted.
@@ -324,7 +369,7 @@ fun GrabApp(
                 DropdownMenuItem(text = { Text("History") }, onClick = { open = false; showHistory = true })
                 DropdownMenuItem(
                     text = { Text(if (privateOn) "Leave private mode" else "Private mode") },
-                    onClick = { open = false; say(setPrivate(!privateOn)) },
+                    onClick = { open = false; setPrivate(!privateOn, ::say) },
                 )
                 HorizontalDivider()
                 // For a page left dimmed and dead by one of its own pop-ups.
@@ -336,10 +381,7 @@ fun GrabApp(
                 })
                 DropdownMenuItem(text = { Text("Copy page report") }, enabled = onPage, onClick = {
                     open = false
-                    browser.report { text ->
-                        copyText(ctx, text)
-                        say("Page report copied")
-                    }
+                    browser.report { full, safe -> details = CopyDetails("Page report", full, safe) }
                 })
             }
         }
@@ -368,10 +410,10 @@ fun GrabApp(
         snackbarHost = { SnackbarHost(snack) },
     ) { padding ->
         when (Tab.entries[tab]) {
-            Tab.BROWSER -> BrowserScreen(padding, browser, browserMenu) { target = it }
-            Tab.DOWNLOADS -> DownloadsScreen(padding) { target = Target(it, userAgent = browser.userAgent) }
-            Tab.FILES -> FilesScreen(padding)
-            Tab.SETTINGS -> SettingsScreen(padding, onClearBrowserData, onThemeChanged) { say(it) }
+            Tab.BROWSER -> BrowserScreen(padding, browser, browserMenu, ::say) { target = it }
+            Tab.DOWNLOADS -> DownloadsScreen(padding, ::say) { target = Target(it, userAgent = browser.userAgent) }
+            Tab.FILES -> FilesScreen(padding) { say(it) }
+            Tab.SETTINGS -> SettingsScreen(padding, { onClearBrowserData(::say) }, onThemeChanged) { say(it) }
         }
     }
 
@@ -391,6 +433,8 @@ fun GrabApp(
             },
         )
     }
+
+    details?.let { d -> CopyDetailsDialog(d) { details = null } }
 
     if (showHistory) HistoryDialog(onDismiss = { showHistory = false }) { url ->
         showHistory = false
@@ -431,4 +475,40 @@ fun EmptyState(title: String, body: String) {
         Text(title, style = MaterialTheme.typography.titleMedium)
         Text(body, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
     }
+}
+
+/** Technical details on offer for copying: [full] as they are, [safe] with addresses cut down and nothing personal. */
+data class CopyDetails(val title: String, val full: String, val safe: String)
+
+/** Shows what is about to be copied. Private parts are left out unless they are asked for. */
+@Composable
+fun CopyDetailsDialog(d: CopyDetails, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var everything by remember(d) { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(d.title) },
+        text = {
+            Column {
+                Text(
+                    if (everything) "Includes full web addresses, which can hold sign-in details and show what you were watching."
+                    else "Web addresses have been shortened so nothing private is copied.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    if (everything) d.full else d.safe, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 8.dp).weight(1f, fill = false).heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                )
+                if (d.full != d.safe) Row(
+                    Modifier.fillMaxWidth().toggleable(value = everything, role = Role.Checkbox) { everything = it }.padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = everything, onCheckedChange = null, modifier = Modifier.padding(12.dp))
+                    Text("Include everything", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { copyText(ctx, if (everything) d.full else d.safe); onDismiss() }) { Text("Copy") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

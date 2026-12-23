@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,13 +45,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.text.DateFormat
 import java.util.Date
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DownloadsScreen(padding: PaddingValues, onPaste: (String) -> Unit) {
+fun DownloadsScreen(padding: PaddingValues, message: (String) -> Unit, onPaste: (String) -> Unit) {
     val ctx = LocalContext.current
     val tasks by DownloadStore.tasks.collectAsStateWithLifecycle()
     val wifi by Net.wifi.collectAsStateWithLifecycle()
     val wifiOnly by Prefs.wifiOnly.flow.collectAsStateWithLifecycle()
+    val refused by DownloadStore.startRefused.collectAsStateWithLifecycle()
     var showPaste by remember { mutableStateOf(false) }
+    var clearingFailed by remember { mutableStateOf(false) }
     val waitingForWifi = wifiOnly && !wifi
 
     Box(Modifier.fillMaxSize().padding(padding)) {
@@ -64,10 +69,11 @@ fun DownloadsScreen(padding: PaddingValues, onPaste: (String) -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item(key = "actions") {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         if (tasks.any { it.active }) TextButton(onClick = { DownloadService.pauseAll(ctx) }) { Text("Pause all") }
                         if (tasks.any { it.status == Status.PAUSED }) TextButton(onClick = { DownloadService.resumeAll(ctx) }) { Text("Resume all") }
-                        if (tasks.any { !it.open }) TextButton(onClick = { DownloadStore.clearFinished() }) { Text("Clear finished") }
+                        if (tasks.any { it.finished }) TextButton(onClick = { DownloadStore.clearFinished() }) { Text("Clear finished") }
+                        if (tasks.any { it.status == Status.FAILED }) TextButton(onClick = { clearingFailed = true }) { Text("Clear failed") }
                     }
                 }
                 if (waitingForWifi && tasks.any { it.status == Status.QUEUED }) item(key = "wifi") {
@@ -77,9 +83,19 @@ fun DownloadsScreen(padding: PaddingValues, onPaste: (String) -> Unit) {
                         modifier = Modifier.padding(horizontal = 4.dp),
                     )
                 }
+                if (refused && !waitingForWifi && tasks.any { it.status == Status.QUEUED }) item(key = "refused") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Android wouldn't let Grab start downloading in the background. It will ask again.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                        )
+                        TextButton(onClick = { DownloadService.wake(ctx) }) { Text("Start now") }
+                    }
+                }
                 // Newest first; running, waiting and paused ones stay at the top.
                 items(tasks.sortedWith(compareBy<Task> { !it.open }.thenByDescending { it.created }), key = { it.id }) {
-                    TaskCard(it, ctx, waitingForWifi)
+                    TaskCard(it, ctx, waitingForWifi, message)
                 }
             }
         }
@@ -88,11 +104,23 @@ fun DownloadsScreen(padding: PaddingValues, onPaste: (String) -> Unit) {
         }
     }
 
+    if (clearingFailed) {
+        val n = tasks.count { it.status == Status.FAILED }
+        AlertDialog(
+            onDismissRequest = { clearingFailed = false },
+            title = { Text("Clear failed downloads?") },
+            text = { Text("${if (n == 1) "1 failed download" else "$n failed downloads"} will be removed, with anything already downloaded. They could no longer carry on from where they stopped.") },
+            confirmButton = { TextButton(onClick = { clearingFailed = false; DownloadStore.clearFailed() }) { Text("Clear") } },
+            dismissButton = { TextButton(onClick = { clearingFailed = false }) { Text("Cancel") } },
+        )
+    }
+
     if (showPaste) PasteDialog(onDismiss = { showPaste = false }) { showPaste = false; onPaste(it) }
 }
 
 @Composable
-private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean) {
+private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean, message: (String) -> Unit) {
+    var details by remember { mutableStateOf<CopyDetails?>(null) }
     val failed = task.status == Status.FAILED
     val scheduled = task.status == Status.QUEUED && task.startAt > System.currentTimeMillis()
     Card(Modifier.fillMaxWidth()) {
@@ -110,7 +138,7 @@ private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean) {
                 }
                 when {
                     task.active -> {
-                        if (scheduled) IconButton(onClick = { DownloadService.resume(ctx, task.id) }) {
+                        if (scheduled) IconButton(onClick = { DownloadService.startNow(ctx, task.id) }) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = "Start now")
                         } else IconButton(onClick = { DownloadService.pause(ctx, task.id) }) {
                             Icon(painterResource(R.drawable.ic_pause), contentDescription = "Pause")
@@ -129,7 +157,10 @@ private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean) {
                     }
                     task.status == Status.DONE -> {
                         if (task.outputUri != null) IconButton(onClick = {
-                            PlayerActivity.open(ctx, Uri.parse(task.outputUri), task.outputName ?: task.title)
+                            val uri = Uri.parse(task.outputUri)
+                            // It may have been deleted outside Grab, in Gallery or a file manager.
+                            if (Library.exists(ctx, uri)) PlayerActivity.open(ctx, uri, task.outputName ?: task.title)
+                            else { DownloadStore.fileGone(task.outputUri); message("That file has been deleted") }
                         }) { Icon(Icons.Filled.PlayArrow, contentDescription = "Play") }
                         IconButton(onClick = { DownloadStore.remove(task.id) }) {
                             Icon(Icons.Filled.Close, contentDescription = "Remove from list")
@@ -139,7 +170,10 @@ private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean) {
                         IconButton(onClick = { DownloadService.resume(ctx, task.id) }) {
                             Icon(Icons.Filled.Refresh, contentDescription = "Try again")
                         }
-                        if (failed && task.log != null) IconButton(onClick = { copyText(ctx, "${task.pageUrl ?: task.url}\n\n${task.log}") }) {
+                        if (failed && task.log != null) IconButton(onClick = {
+                            val full = "${task.pageUrl ?: task.url}\n\n${task.log}"
+                            details = CopyDetails("Copy error details", full, redact(full, task.confidential))
+                        }) {
                             Icon(painterResource(R.drawable.ic_copy), contentDescription = "Copy error details")
                         }
                         IconButton(onClick = { DownloadStore.remove(task.id) }) {
@@ -148,6 +182,7 @@ private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean) {
                     }
                 }
             }
+            details?.let { d -> CopyDetailsDialog(d) { details = null } }
             val bar = Modifier.fillMaxWidth().padding(top = 8.dp, end = 8.dp)
             if (task.status == Status.RUNNING) {
                 if (task.progress in 0f..99.9f) LinearProgressIndicator(progress = { task.progress / 100f }, modifier = bar)
@@ -185,10 +220,11 @@ private fun statusLine(t: Task, waitingForWifi: Boolean): String = when (t.statu
     }
     Status.PAUSED -> buildString {
         append("Paused")
+        if (t.startAt > System.currentTimeMillis()) append(" · set to start ${Scheduler.describe(t.startAt)}")
         if (t.progress in 0f..99.9f) append(" · ${t.progress.toInt()}%")
         append(" · ${quality(t)}")
     }
-    Status.DONE -> (t.outputName ?: "Done") + if (t.privateFile) " · private" else ""
+    Status.DONE -> (t.outputName ?: "Done") + (if (t.privateFile) " · private" else "") + if (t.fileGone) " · file deleted" else ""
     Status.FAILED -> t.error ?: "Failed"
     Status.CANCELLED -> "Cancelled"
 }
