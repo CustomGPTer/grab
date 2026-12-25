@@ -316,9 +316,12 @@ object DownloadStore {
         return hit
     }
 
-    fun remove(id: String) {
-        _tasks.update { l -> l.filterNot { it.id == id } }
-        dropTemp(listOf(id))
+    fun remove(id: String) = remove(setOf(id))
+
+    /** Takes several off the list at once, with anything they had so far. */
+    fun remove(ids: Set<String>) {
+        _tasks.update { l -> l.filterNot { it.id in ids } }
+        dropTemp(ids.toList())
         save()
     }
 

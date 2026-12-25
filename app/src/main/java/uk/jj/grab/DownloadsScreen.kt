@@ -21,6 +21,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -30,9 +32,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,12 +47,15 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DownloadsScreen(padding: PaddingValues, message: (String) -> Unit, onPaste: (String) -> Unit) {
+fun DownloadsScreen(padding: PaddingValues, message: (String) -> Unit, sel: Selection = remember { Selection() }, onPaste: (String) -> Unit) {
     val ctx = LocalContext.current
     val tasks by DownloadStore.tasks.collectAsStateWithLifecycle()
     val wifi by Net.wifi.collectAsStateWithLifecycle()
@@ -56,6 +64,10 @@ fun DownloadsScreen(padding: PaddingValues, message: (String) -> Unit, onPaste: 
     var showPaste by remember { mutableStateOf(false) }
     var clearingFailed by remember { mutableStateOf(false) }
     val waitingForWifi = wifiOnly && !wifi
+    // Long press a download to choose several.
+    val scope = rememberCoroutineScope()
+    val ids = tasks.map { it.id }
+    LaunchedEffect(ids) { sel.show(ids) }
 
     Box(Modifier.fillMaxSize().padding(padding)) {
         if (tasks.isEmpty()) {
@@ -95,11 +107,11 @@ fun DownloadsScreen(padding: PaddingValues, message: (String) -> Unit, onPaste: 
                 }
                 // Newest first; running, waiting and paused ones stay at the top.
                 items(tasks.sortedWith(compareBy<Task> { !it.open }.thenByDescending { it.created }), key = { it.id }) {
-                    TaskCard(it, ctx, waitingForWifi, message)
+                    TaskCard(it, ctx, waitingForWifi, sel, message)
                 }
             }
         }
-        FloatingActionButton(onClick = { showPaste = true }, modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)) {
+        if (!sel.on) FloatingActionButton(onClick = { showPaste = true }, modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)) {
             Icon(Icons.Filled.Add, contentDescription = "Paste a link")
         }
     }
@@ -115,15 +127,38 @@ fun DownloadsScreen(padding: PaddingValues, message: (String) -> Unit, onPaste: 
         )
     }
 
+    val picked = tasks.filter { it.id in sel }
+    if (sel.asking && picked.isNotEmpty()) {
+        // Some may have been deleted outside Grab, in Gallery or a file manager.
+        val refs = picked.filter { it.status == Status.DONE }.mapNotNull { it.outputUri }
+        var saved by remember { mutableIntStateOf(0) }
+        LaunchedEffect(refs) { saved = withContext(Dispatchers.IO) { refs.count { Library.exists(ctx, Uri.parse(it)) } } }
+        DeleteDownloadsDialog(picked, saved, onDismiss = { sel.asking = false }) { files ->
+            val going = picked.map { it.id }.toSet()
+            sel.clear()
+            scope.launch {
+                val left = withContext(Dispatchers.IO) { DownloadService.discard(ctx, going, files) }
+                message(
+                    if (left > 0) "Taken off the list, but ${if (left == 1) "a file" else "$left files"} couldn't be deleted"
+                    else if (going.size == 1) "Download deleted" else "${going.size} downloads deleted"
+                )
+            }
+        }
+    }
+
     if (showPaste) PasteDialog(onDismiss = { showPaste = false }) { showPaste = false; onPaste(it) }
 }
 
 @Composable
-private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean, message: (String) -> Unit) {
+private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean, sel: Selection, message: (String) -> Unit) {
     var details by remember { mutableStateOf<CopyDetails?>(null) }
     val failed = task.status == Status.FAILED
     val scheduled = task.status == Status.QUEUED && task.startAt > System.currentTimeMillis()
-    Card(Modifier.fillMaxWidth()) {
+    val picked = task.id in sel
+    Card(
+        Modifier.fillMaxWidth().pickable(sel, task.id, CardDefaults.shape),
+        colors = if (picked) CardDefaults.cardColors(containerColor = pickedColor(MaterialTheme.colorScheme.surfaceContainerHighest)) else CardDefaults.cardColors(),
+    ) {
         Column(Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -137,6 +172,8 @@ private fun TaskCard(task: Task, ctx: Context, waitingForWifi: Boolean, message:
                     )
                 }
                 when {
+                    // The buttons are out of the way while choosing, so a tap meant to tick a row never cancels or removes it.
+                    sel.on -> Checkbox(checked = picked, onCheckedChange = null, modifier = Modifier.padding(12.dp))
                     task.active -> {
                         if (scheduled) IconButton(onClick = { DownloadService.startNow(ctx, task.id) }) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = "Start now")

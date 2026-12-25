@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.textclassifier.TextClassifier
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -299,6 +300,9 @@ fun GrabApp(
     val scope = rememberCoroutineScope()
     val snack = remember { SnackbarHostState() }
     var tab by rememberSaveable { mutableIntStateOf(Tab.BROWSER.ordinal) }
+    // What is ticked in Downloads or Files; each tab starts with nothing ticked.
+    val sel = remember(tab) { Selection() }
+    BackHandler(enabled = sel.on) { sel.clear() }
     var target by remember { mutableStateOf<Target?>(null) }
     var showHistory by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf<CopyDetails?>(null) }
@@ -390,7 +394,8 @@ fun GrabApp(
     Scaffold(
         topBar = {
             // The browser tab has its own address bar; the others get a plain title bar.
-            if (tab != Tab.BROWSER.ordinal) TopAppBar(title = { Text(Tab.entries[tab].label) })
+            if (sel.on) SelectBar(sel)
+            else if (tab != Tab.BROWSER.ordinal) TopAppBar(title = { Text(Tab.entries[tab].label) })
         },
         bottomBar = {
             NavigationBar {
@@ -411,8 +416,8 @@ fun GrabApp(
     ) { padding ->
         when (Tab.entries[tab]) {
             Tab.BROWSER -> BrowserScreen(padding, browser, browserMenu, ::say) { target = it }
-            Tab.DOWNLOADS -> DownloadsScreen(padding, ::say) { target = Target(it, userAgent = browser.userAgent) }
-            Tab.FILES -> FilesScreen(padding) { say(it) }
+            Tab.DOWNLOADS -> DownloadsScreen(padding, ::say, sel) { target = Target(it, userAgent = browser.userAgent) }
+            Tab.FILES -> FilesScreen(padding, sel) { say(it) }
             Tab.SETTINGS -> SettingsScreen(padding, { onClearBrowserData(::say) }, onThemeChanged) { say(it) }
         }
     }

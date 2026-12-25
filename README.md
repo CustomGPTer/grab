@@ -1,4 +1,4 @@
-# Grab 2.2.4 — video and audio downloader for Android
+# Grab 2.2.5 — video and audio downloader for Android
 
 Original app. No ads, no analytics, no accounts. Grab only talks to the sites you visit or download
 from, and to GitHub once a day to update its download engine and its YouTube advert rules.

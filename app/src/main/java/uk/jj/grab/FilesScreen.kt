@@ -10,7 +10,6 @@ import android.provider.MediaStore
 import android.util.Size
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -104,7 +103,7 @@ private fun queryPrivate(ctx: Context): List<MediaFile> =
     }
 
 @Composable
-fun FilesScreen(padding: PaddingValues, message: (String) -> Unit) {
+fun FilesScreen(padding: PaddingValues, sel: Selection = remember { Selection() }, message: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val tasks by DownloadStore.tasks.collectAsStateWithLifecycle()
@@ -118,6 +117,9 @@ fun FilesScreen(padding: PaddingValues, message: (String) -> Unit) {
     LaunchedEffect(doneCount, refresh, showPrivate) {
         files = withContext(Dispatchers.IO) { if (showPrivate) queryPrivate(ctx) else queryGallery(ctx) }
     }
+    // Long press a file to choose several. Going between Gallery and Private starts afresh.
+    LaunchedEffect(showPrivate) { sel.clear() }
+    LaunchedEffect(files) { sel.show(files.map { it.uri.toString() }) }
 
     Column(Modifier.fillMaxSize().padding(padding)) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -131,7 +133,7 @@ fun FilesScreen(padding: PaddingValues, message: (String) -> Unit) {
             LazyColumn(contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 items(files, key = { it.uri.toString() }) { f ->
                     FileRow(
-                        f,
+                        f, sel,
                         onOpen = { PlayerActivity.open(ctx, f.uri, f.name) },
                         onDelete = { pendingDelete = f },
                         onRename = { renaming = f },
@@ -181,6 +183,27 @@ fun FilesScreen(padding: PaddingValues, message: (String) -> Unit) {
         )
     }
 
+    val picked = files.filter { it.uri.toString() in sel }
+    if (sel.asking && picked.isNotEmpty()) AlertDialog(
+        onDismissRequest = { sel.asking = false },
+        title = { Text(if (picked.size == 1) "Delete this file?" else "Delete ${picked.size} files?") },
+        text = { Text(if (picked.size == 1) picked.first().name else "They will be deleted from this phone, ${humanSize(picked.sumOf { it.size })} in all.") },
+        confirmButton = {
+            TextButton(onClick = {
+                sel.clear()
+                scope.launch {
+                    val left = withContext(Dispatchers.IO) { picked.count { !Library.delete(ctx, it.uri, it.file) } }
+                    message(
+                        if (left > 0) "Couldn't delete ${if (left == 1) "one file" else "$left files"}"
+                        else if (picked.size == 1) "File deleted" else "${picked.size} files deleted"
+                    )
+                    refresh++
+                }
+            }) { Text("Delete") }
+        },
+        dismissButton = { TextButton(onClick = { sel.asking = false }) { Text("Cancel") } },
+    )
+
     pendingDelete?.let { f ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
@@ -202,7 +225,7 @@ fun FilesScreen(padding: PaddingValues, message: (String) -> Unit) {
 }
 
 @Composable
-private fun FileRow(f: MediaFile, onOpen: () -> Unit, onDelete: () -> Unit, onRename: () -> Unit, onMoveToGallery: () -> Unit) {
+private fun FileRow(f: MediaFile, sel: Selection, onOpen: () -> Unit, onDelete: () -> Unit, onRename: () -> Unit, onMoveToGallery: () -> Unit) {
     val ctx = LocalContext.current
     var thumb by remember(f.uri) { mutableStateOf<ImageBitmap?>(null) }
     var menu by remember { mutableStateOf(false) }
@@ -214,8 +237,10 @@ private fun FileRow(f: MediaFile, onOpen: () -> Unit, onDelete: () -> Unit, onRe
             } catch (_: Exception) { null }
         }
     }
+    val picked = f.uri.toString() in sel
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+        Modifier.fillMaxWidth().then(if (picked) Modifier.background(pickedColor(MaterialTheme.colorScheme.background)) else Modifier)
+            .pickable(sel, f.uri.toString(), onOpen = onOpen).padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -229,6 +254,7 @@ private fun FileRow(f: MediaFile, onOpen: () -> Unit, onDelete: () -> Unit, onRe
                 painterResource(if (f.isAudio) R.drawable.ic_audio else R.drawable.ic_movie),
                 contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (sel.on) Tick(picked, Modifier.align(Alignment.TopStart).padding(5.dp))
         }
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(f.name, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)

@@ -25,8 +25,8 @@ android {
         applicationId = "uk.jj.grab"
         minSdk = 29
         targetSdk = 35
-        versionCode = 12
-        versionName = "2.2.4"
+        versionCode = 13
+        versionName = "2.2.5"
         // Galaxy S23 is arm64. Add "armeabi-v7a" if you ever need 32-bit devices.
         ndk { abiFilters += listOf("arm64-v8a") }
     }

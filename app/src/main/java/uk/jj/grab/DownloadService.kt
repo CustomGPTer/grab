@@ -417,6 +417,25 @@ class DownloadService : Service() {
             Scheduler.arm(ctx)
         }
 
+        /**
+         * Takes downloads off the list for good, stopping any still going. With [files], what they saved is deleted
+         * from the phone too. Returns how many files couldn't be deleted. Call off the main thread.
+         */
+        fun discard(ctx: Context, ids: Set<String>, files: Boolean): Int {
+            val picked = DownloadStore.tasks.value.filter { it.id in ids }
+            // Off the list first: a download that is stopped then finds itself gone, and clears up after itself.
+            DownloadStore.remove(ids)
+            picked.filter { it.status == Status.RUNNING }.forEach { stopProcess(it.id) }
+            Scheduler.arm(ctx)
+            if (!files) return 0
+            return picked.filter { it.status == Status.DONE && it.outputUri != null }.count { t ->
+                val uri = Uri.parse(t.outputUri)
+                val gone = Library.delete(ctx, uri, if (uri.scheme == "file") File(uri.path ?: "") else null)
+                if (gone) forgetResult(ctx, t)
+                !gone
+            }
+        }
+
         /** Pauses one download, keeping what it has so far. */
         fun pause(ctx: Context, id: String) {
             val t = DownloadStore.get(id) ?: return
