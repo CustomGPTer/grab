@@ -47,6 +47,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -84,6 +85,15 @@ class PlayerActivity : ComponentActivity() {
             val at = Prefs.playPosition(key)
             if (at > 0) seekTo(at)
             playWhenReady = true
+            // The screen stays on while a video plays or is getting ready to, and may go off as usual once it is paused or over.
+            addListener(object : Player.Listener {
+                override fun onEvents(player: Player, events: Player.Events) {
+                    if (!events.containsAny(Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)) return
+                    val busy = player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING
+                    if (player.playWhenReady && busy) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            })
         }
         player = p
 

@@ -270,7 +270,7 @@ private fun statusLine(t: Task, waitingForWifi: Boolean): String = when (t.statu
 private fun PasteDialog(onDismiss: () -> Unit, onSubmit: (String) -> Unit) {
     val clip = LocalClipboardManager.current
     var text by remember {
-        val fromClip = clip.getText()?.text?.let { Regex("""https?://\S+""").find(it)?.value } ?: ""
+        val fromClip = clip.getText()?.text?.let { linkIn(it) } ?: ""
         mutableStateOf(fromClip)
     }
     AlertDialog(

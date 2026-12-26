@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -28,6 +29,7 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -60,7 +62,7 @@ data class Target(
  * @param profile  null for the normal browser; a name gives a separate, disposable store of cookies and
  *                 site data, which is how private mode is kept apart from your normal logins.
  */
-class Browser(private val activity: ComponentActivity, startUrl: String?, private val profile: String? = null) {
+class Browser(private val activity: ComponentActivity, startUrl: String?, val profile: String? = null) {
 
     val isPrivate: Boolean get() = profile != null
 
@@ -85,6 +87,15 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         .replace("; wv", "")
         .replace(Regex("""Version/\d+(\.\d+)* """), "")
 
+    /** The page's own process has ended, so this browser can't be used again: whoever owns it must put another in its place. */
+    var onGone: (() -> Unit)? = null
+
+    /** A page to open once this browser is next on screen. */
+    private var waiting: String? = null
+
+    /** Something to tell the user about this browser, said once. */
+    val notes = Channel<String>(Channel.CONFLATED)
+
     /** A direct media link was tapped in the page. */
     var onDirectDownload: ((Target) -> Unit)? = null
 
@@ -94,6 +105,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
     private var clearHistoryWhenLoaded = false
     private var destroyed = false
     private var lastVisited = ""
+    private var startedPage = ""                           // the page the title belongs to
     private val consoleLog = ArrayDeque<String>()          // the page's most recent errors and warnings
     private val blockedLog = LinkedHashSet<String>()       // hosts the blocker has stopped on this page
     private var playbackSeen = ""                          // what the last playback check found, with the page it was on
@@ -141,7 +153,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         setDownloadListener { link, _, _, _, _ ->
             val page = this@Browser.url.value
             val stream = Stream(link, "File", page, System.currentTimeMillis())
-            onDirectDownload?.invoke(Target(page, this@Browser.title.value, listOf(stream), true, userAgent, stream, isPrivate, profile))
+            onDirectDownload?.invoke(Target(page, this@Browser.title.value.ifBlank { null }, listOf(stream), true, userAgent, stream, isPrivate, profile))
         }
         installYouTube(this)                                      // before the first page loads
         if (startUrl != null) loadUrl(startUrl)
@@ -165,6 +177,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
     // ---- navigation ----
 
     fun load(input: String) {
+        waiting = null
         home.value = false
         webView.onResume()
         webView.loadUrl(normalise(input))
@@ -251,7 +264,18 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         webView.onPause()
     }
 
-    fun resume() { if (!destroyed && !home.value) webView.onResume() }
+    fun resume() {
+        if (destroyed || home.value) return
+        webView.onResume()
+        waiting?.let { load(it) }
+    }
+
+    /** Stands in for a browser whose page process has ended: on the same page, which is loaded when it is next on screen. */
+    fun openLater(page: String) {
+        home.value = false
+        url.value = page
+        waiting = page
+    }
 
     fun destroy() {
         if (destroyed) return
@@ -274,6 +298,9 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
         webView.clearFormData()
         sniffer.clear()
         videos.value = 0
+        title.value = ""
+        startedPage = ""
+        waiting = null
         clearPlayback()
         noticeDismissed = ""
         clearHistoryWhenLoaded = true
@@ -482,7 +509,16 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
             synchronized(blockedLog) { blockedLog.clear() }
             videos.value = 0
             clearPlayback()
+            // A new page has a name of its own, or none: never the last page's.
+            if (u != startedPage) { startedPage = u.orEmpty(); title.value = "" }
             setPage(u)
+        }
+
+        // The page crashed, or Android ended it to free memory. Left unanswered, Android closes the whole app with it.
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            Log.w(App.TAG, "web page process gone, crashed: ${detail.didCrash()}")
+            onGone?.invoke() ?: destroy()
+            return true
         }
 
         // Fires for every address change, including ones a single-page site makes without reloading.
@@ -557,6 +593,8 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
             val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
             // A throwaway view whose only job is to reveal where the new window wanted to go.
             val probe = WebView(view.context)
+            // In private mode it uses the private store too, never the normal browser's logins.
+            if (profile != null) try { WebViewCompat.setProfile(probe, profile) } catch (_: Throwable) { }
             probe.webViewClient = object : WebViewClient() {
                 private var done = false
                 private fun take(u: String?) {
@@ -567,6 +605,7 @@ class Browser(private val activity: ComponentActivity, startUrl: String?, privat
                 }
                 override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean { take(r.url.toString()); return true }
                 override fun onPageStarted(v: WebView, u: String?, favicon: Bitmap?) = take(u)
+                override fun onRenderProcessGone(v: WebView, d: RenderProcessGoneDetail): Boolean { done = true; v.destroy(); return true }
             }
             transport.webView = probe
             resultMsg.sendToTarget()

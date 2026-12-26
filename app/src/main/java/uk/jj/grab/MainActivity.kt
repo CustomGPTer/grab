@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.textclassifier.TextClassifier
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -78,7 +79,8 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var normal: Browser
+    private var normalBrowser by mutableStateOf<Browser?>(null)
+    private val normal: Browser get() = checkNotNull(normalBrowser)
 
     /** The private-mode browser, while private mode is on. It has its own cookies, wiped when it is closed. */
     private var privateBrowser by mutableStateOf<Browser?>(null)
@@ -95,7 +97,7 @@ class MainActivity : ComponentActivity() {
             Prefs.START_LAST -> Prefs.lastUrl.ifBlank { null }
             else -> null                    // Grab's own home page
         }
-        normal = Browser(this, start)
+        normalBrowser = make(start)
 
         // A shared link is acted on once, not again each time Android rebuilds the screen.
         if (savedInstanceState == null) handleIntent(intent)
@@ -124,6 +126,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun make(start: String?, profile: String? = null): Browser =
+        Browser(this, start, profile).also { b -> b.onGone = { replace(b) } }
+
+    private var lastGone = 0L
+
+    /**
+     * A browser's page ended without warning, and its web view can't be used again. Put a new one in its place, on the
+     * same page: at once if it is on screen, otherwise when it next is. A page that does it again straight away is left
+     * closed rather than tried for ever.
+     */
+    private fun replace(old: Browser) {
+        val wasPrivate = old === privateBrowser
+        if (isFinishing || isDestroyed || (!wasPrivate && old !== normalBrowser)) return old.destroy()
+        val fresh = try { make(null, old.profile) } catch (_: Throwable) { null } ?: return old.destroy()
+        val page = old.url.value.takeIf { !old.home.value && it.startsWith("http") }
+        val shown = old === (privateBrowser ?: normal)
+        if (wasPrivate) {
+            Cookies.privateSession = old.profile?.let { Cookies.PrivateSession(it, fresh.cookieJar) }
+            privateBrowser = fresh
+        } else normalBrowser = fresh
+        old.destroy()
+        if (page == null) return
+        if (!shown) return fresh.openLater(page)
+        val now = SystemClock.elapsedRealtime()
+        val again = lastGone > 0 && now - lastGone < 15_000
+        lastGone = now
+        if (again) { fresh.notes.trySend("That page keeps stopping, so it was closed"); return }
+        fresh.openLater(page)
+        fresh.notes.trySend("That page stopped working, so it was opened again")
+    }
+
     /** Clears the normal browser and, if private mode is on, that one too. [say] is told what really happened. */
     private fun clearBrowserData(say: (String) -> Unit) {
         val private = privateBrowser
@@ -144,7 +177,7 @@ class MainActivity : ComponentActivity() {
                 normal.pause()
                 AdBlock.forgetPrivate()
                 val profile = Browser.newPrivateProfile()
-                val b = Browser(this, null, profile)
+                val b = make(null, profile)
                 Cookies.privateSession = Cookies.PrivateSession(profile, b.cookieJar)
                 privateBrowser = b
                 "Private mode on"
@@ -243,7 +276,7 @@ class MainActivity : ComponentActivity() {
             if (Build.VERSION.SDK_INT >= 31 && d.classificationStatus == ClipDescription.CLASSIFICATION_COMPLETE &&
                 d.getConfidenceScore(TextClassifier.TYPE_URL) < 0.5f) return   // Android says it is not a web address
             val text = clipboard.primaryClip?.getItemAt(0)?.text?.toString() ?: return
-            val url = Regex("""https?://\S+""").find(text)?.value ?: return
+            val url = linkIn(text) ?: return
             DownloadStore.copiedUrl.value = url
         } catch (_: Exception) { /* clipboard not readable right now */ }
     }
@@ -251,8 +284,10 @@ class MainActivity : ComponentActivity() {
     /** Text shared to Grab from another app: take the first web address in it. */
     private fun handleIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
+        // Opened from the recent apps list: Android hands over the last request again, which has been dealt with.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
-        val url = Regex("""https?://\S+""").find(text)?.value ?: return
+        val url = linkIn(text) ?: return
         DownloadStore.incomingUrl.value = url
     }
 
@@ -340,6 +375,8 @@ fun GrabApp(
             if (result == SnackbarResult.ActionPerformed) target = Target(url, userAgent = browser.userAgent)
         }
     }
+
+    LaunchedEffect(browser) { for (note in browser.notes) say(note) }
 
     // Pop-ups and redirects the browser stopped: say so, and let the user open one if it was wanted.
     LaunchedEffect(browser) {

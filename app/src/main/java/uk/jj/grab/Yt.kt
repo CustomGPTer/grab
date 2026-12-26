@@ -432,8 +432,11 @@ object Yt {
     )
     private val UNREACHABLE = listOf(
         "name resolution", "network is unreachable", "timed out", "connection reset", "connection refused", "no address associated",
-        "unable to resolve", "certificate verify", "http error 429", "http error 5", "unsupported url", "drm",
+        "unable to resolve", "certificate verify", "http error 429", "http error 5", "unsupported url",
     )
+    // Whole words only: these also turn up inside site names and video names (wdrmaus.de, George).
+    private val DRM = Regex("""\bdrm\b""")
+    private val REGION = Regex("""\bgeo\b|\bgeo[- _]?(restrict|block)|not available in your|your country""")
 
     /**
      * Could being logged in make a difference to this failure? Not if the phone, the connection or the converter is
@@ -441,7 +444,7 @@ object Yt {
      */
     internal fun mayNeedLogin(text: String?): Boolean {
         val line = text.orEmpty().lines().filter { "ERROR" in it }.joinToString("\n").ifBlank { text.orEmpty() }.lowercase()
-        return line.isNotBlank() && LOCAL.none { it in line } && UNREACHABLE.none { it in line }
+        return line.isNotBlank() && LOCAL.none { it in line } && UNREACHABLE.none { it in line } && !DRM.containsMatchIn(line)
     }
 
     /** Any YouTube address: advice about catching a page's stream doesn't apply there (it plays in small pieces). */
@@ -462,10 +465,10 @@ object Yt {
             "confirm your age" in low || "age-restricted" in low || "age restricted" in low || "inappropriate for some users" in low ->
                 "This video is age-restricted. Log in to the site in the Browser tab with an account that's allowed to watch it, then try again."
             "no space left" in low || "errno 28" in low -> NO_SPACE
-            "drm" in low -> "This video is DRM-protected. No downloader can save it."
+            DRM.containsMatchIn(low) -> "This video is DRM-protected. No downloader can save it."
             "sign in" in low || "log in" in low || "login" in low || "members" in low || "cookies" in low ->
                 LOGIN_NEEDED
-            "geo" in low || "not available in your" in low || "your country" in low -> "The site says this video is not available in your region."
+            REGION.containsMatchIn(low) -> "The site says this video is not available in your region."
             "http error 403" in low -> "The site refused the request (403 Forbidden)."
             "http error 404" in low -> "The site says this page or video no longer exists (404)."
             "http error 429" in low -> "The site is rate-limiting you (429). Wait a while and try again."

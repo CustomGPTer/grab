@@ -122,3 +122,19 @@ fun copyText(ctx: Context, text: String) {
             ?.setPrimaryClip(android.content.ClipData.newPlainText(OWN_CLIP, text))
     } catch (_: Exception) { /* clipboard refused; nothing useful to do */ }
 }
+
+private val SHARED_LINK = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
+
+/** The first web address in [text], without the full stop, comma or bracket that follows it in a sentence. */
+fun linkIn(text: String?): String? {
+    var u = SHARED_LINK.find(text ?: return null)?.value ?: return null
+    while (true) {
+        val last = u.last()
+        val closes = when (last) { ')' -> '('; ']' -> '['; '}' -> '{'; else -> null }
+        val loose = if (closes != null) u.count { it == last } > u.count { it == closes } else last in ".,;:!?'\u2019\u201D\u2026*"
+        if (!loose) break
+        u = u.dropLast(1)
+    }
+    val rest = u.substringAfter("://")
+    return if (rest.isEmpty()) null else u.substringBefore("://").lowercase() + "://" + rest
+}
